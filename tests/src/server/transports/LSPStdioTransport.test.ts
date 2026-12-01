@@ -359,11 +359,11 @@ describe('LSPStdioTransport', () => {
 				PEER,
 			)
 			generations.push(readPeerPid(collectPeerMessages(chunks.calls.flat())))
-			if (ending === 'close') await transport.close()
-			else
-				await transport.send(
-					encodeLSPMessage({ jsonrpc: '2.0', method: 'probe/exit', params: { code: 0 } }),
-				)
+			await (ending === 'close'
+				? transport.close()
+				: transport.send(
+						encodeLSPMessage({ jsonrpc: '2.0', method: 'probe/exit', params: { code: 0 } }),
+					))
 			await waitForCondition(
 				`the ${ending} exit event`,
 				() => exits.count === generations.length,

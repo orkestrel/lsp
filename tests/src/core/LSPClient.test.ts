@@ -157,7 +157,7 @@ describe('LSPClient', () => {
 		})
 	})
 
-	it('does not cancel an initialize request at its deadline', async () => {
+	it('leaves an initialize request uncancelled at its deadline', async () => {
 		const transport = new LSPFixtureTransport({ initialize: false })
 		const client = new LSPClient({ transport, workspace: 'file:///workspace', timeout: 10 })
 
@@ -180,7 +180,7 @@ describe('LSPClient', () => {
 		expect(transport.operations).not.toContain(LSP_METHODS.exit)
 	})
 
-	it('negative control: reports initialized before initialize', async () => {
+	it('rejects initialized before initialize as a negative control', async () => {
 		const transport = new LSPFixtureTransport()
 
 		await transport.send(
@@ -1405,7 +1405,7 @@ describe('LSPClient', () => {
 		expect(client.emitter.destroyed).toBe(true)
 	})
 
-	it('does not write exit after the transport generation exits', async () => {
+	it('omits exit after the transport generation exits', async () => {
 		const transport = new LSPFixtureTransport()
 		const client = new LSPClient({ transport, workspace: 'file:///workspace' })
 		await client.start()
@@ -1485,7 +1485,7 @@ describe('LSPClient', () => {
 		await client.destroy()
 	})
 
-	it('does not initialize a superseded transport generation', async () => {
+	it('skips initializing a superseded transport generation', async () => {
 		const transport = new LSPFixtureTransport({ defer: true })
 		const restart = new LSPObservation<Promise<void> | undefined>(undefined)
 		const client = new LSPClient({

@@ -25,6 +25,7 @@ import {
 } from '@src/core'
 import { attempt, isArray, isRecord } from '@orkestrel/contract'
 import {
+	isJSONRPCRequest,
 	JSONRPC_INTERNAL_ERROR,
 	JSONRPC_INVALID_PARAMS,
 	JSONRPC_INVALID_REQUEST,
@@ -59,13 +60,14 @@ import {
 	TextDocumentSyncKind,
 } from 'vscode-languageserver-protocol'
 
+import type { MatrixCase, MatrixValue, StateScenario } from '@orkestrel/test'
 import type { JSONRPCMessage } from '@orkestrel/jsonrpc'
-import type { LSPDecodeState, LSPExit } from '@src/core'
+import type { LSPClientEventMap, LSPDecodeState, LSPExit } from '@src/core'
 import type { LSPStdioTransportOptions } from '@src/server'
-import { encodeLSPMessage, parseLSPMessages } from '@src/core'
+import { encodeLSPMessage, isLSPError, LSPClient, parseLSPMessages } from '@src/core'
 import { isRunning } from '@orkestrel/test/server'
-import { waitForCondition } from '@orkestrel/test'
-import { WORKSPACE_ROOT } from './setup.js'
+import { createRecorders, waitForCondition, waitForDelay } from '@orkestrel/test'
+import { LSPFixtureTransport, LSPObservation, WORKSPACE_ROOT } from './setup.js'
 import { fileURLToPath } from 'node:url'
 
 /** Bounds fixture-peer waits on a contended host. */
@@ -1507,3 +1509,651 @@ export function readLSPPackageName(root: URL): string {
 export function throwTransportListenerFault(): void {
 	throw new Error('the chunk listener threw')
 }
+
+/** Lists every observable lifecycle state of an `LSPClient` instance. */
+export const LSP_CLIENT_MATRIX_STATES = Object.freeze([
+	'idle',
+	'starting',
+	'ready',
+	'closed',
+	'destroyed',
+] as const)
+
+/** Names an observable `LSPClient` lifecycle state in the matrix proof. */
+export type LSPClientMatrixState = (typeof LSP_CLIENT_MATRIX_STATES)[number]
+
+/** Lists every `LSPClient` operation or transport exit modeled as a matrix event. */
+export const LSP_CLIENT_MATRIX_EVENTS = Object.freeze([
+	'beginStart',
+	'completeStart',
+	'openPull',
+	'openPush',
+	'closeOpen',
+	'closeMissing',
+	'transportExit',
+	'destroy',
+] as const)
+
+/** Names an `LSPClient` matrix event. */
+export type LSPClientMatrixEvent = (typeof LSP_CLIENT_MATRIX_EVENTS)[number]
+
+/** Maps domain concepts mentioned in `why` prose to the condition columns that must ground them. */
+export const LSP_CLIENT_SPOKEN_RULES: ReadonlyArray<
+	readonly [pattern: RegExp, fields: readonly string[]]
+> = Object.freeze([
+	[/\b(?:idle|starting|ready|closed|destroyed)\b/iu, ['from']],
+	[/\b(?:initialize|pull|push|didClose|shutdown|exit)\b/iu, ['event']],
+])
+
+function createMatrixClientFixture(
+	fromState: LSPClientMatrixState,
+	event: LSPClientMatrixEvent,
+): {
+	readonly transport: LSPFixtureTransport
+	readonly client: LSPClient
+} {
+	const deferHandshake =
+		fromState === 'starting' ||
+		(event === 'beginStart' && (fromState === 'idle' || fromState === 'closed'))
+	const transport = new LSPFixtureTransport({
+		capabilities: {
+			textDocumentSync: 1,
+			...(event === 'openPull' || event === 'closeOpen'
+				? {
+						diagnosticProvider: {
+							interFileDependencies: false,
+							workspaceDiagnostics: false,
+						},
+					}
+				: {}),
+		},
+		initialize: !deferHandshake,
+		handler: (peer, message) => {
+			if (isJSONRPCRequest(message) && message.method === LSP_METHODS.diagnostic) {
+				peer.receive({
+					jsonrpc: '2.0',
+					id: message.id,
+					result: { kind: 'full', resultId: 'r1', items: [] },
+				})
+				return
+			}
+			if (event === 'openPush' && 'method' in message && message.method === LSP_METHODS.open) {
+				peer.receive({
+					jsonrpc: '2.0',
+					method: LSP_METHODS.publish,
+					params: { uri: 'file:///workspace/push.ts', diagnostics: [] },
+				})
+			}
+		},
+	})
+	const client = new LSPClient({
+		transport,
+		workspace: 'file:///workspace',
+		timeout: 1_000,
+	})
+	return { transport, client }
+}
+
+function readObservedClientState(
+	client: LSPClient,
+	inFlightStart: Promise<void> | undefined,
+	startSettled: boolean,
+	exitsCount: number,
+	everClosed: boolean,
+): LSPClientMatrixState {
+	if (client.emitter.destroyed) return 'destroyed'
+	if (client.capabilities !== undefined) return 'ready'
+	if (inFlightStart !== undefined && !startSettled && exitsCount === 0) return 'starting'
+	if (exitsCount > 0 || everClosed) return 'closed'
+	return 'idle'
+}
+
+/** Runs one real `LSPClient` transition scenario and records its observed outcome. */
+export async function runLSPClientTransitionCase(
+	fromState: LSPClientMatrixState,
+	event: LSPClientMatrixEvent,
+): Promise<MatrixCase> {
+	const { transport, client } = createMatrixClientFixture(fromState, event)
+	const recorders = createRecorders<LSPClientEventMap, keyof LSPClientEventMap>(client.emitter, [
+		'notification',
+		'exit',
+		'error',
+	])
+	const pending = new LSPObservation<Promise<void> | undefined>(undefined)
+	const startSettled = new LSPObservation(false)
+
+	if (fromState === 'starting') {
+		const started = client.start()
+		started.then(
+			() => {
+				startSettled.value = true
+			},
+			() => {
+				startSettled.value = true
+			},
+		)
+		pending.value = started
+		await waitForCondition(
+			'initialize request in flight',
+			() => transport.request(LSP_METHODS.initialize) !== undefined,
+			{ budget: 1_000 },
+		)
+	} else if (fromState === 'ready') {
+		await client.start()
+		if (event === 'closeOpen') {
+			await client.open(
+				{
+					uri: 'file:///workspace/open.ts',
+					languageId: 'typescript',
+					version: 1,
+					text: 'const x = 1',
+				},
+				{ signal: AbortSignal.timeout(1_000) },
+			)
+		}
+	} else if (fromState === 'closed') {
+		transport.exit({ code: 1, signal: null })
+	} else if (fromState === 'destroyed') {
+		await client.destroy()
+	}
+
+	recorders.exit.clear()
+	recorders.error.clear()
+	recorders.notification.clear()
+
+	const startsBefore = transport.starts
+	const outcome = await executeClientEvent(
+		client,
+		transport,
+		event,
+		fromState,
+		pending,
+		startSettled,
+		startsBefore,
+	)
+
+	const to = readObservedClientState(
+		client,
+		pending.value,
+		startSettled.value,
+		recorders.exit.count,
+		fromState === 'closed',
+	)
+	const capabilities = client.capabilities === undefined ? 'absent' : 'present'
+	const emits = recorders.exit.count > 0 ? 'exit' : 'none'
+
+	if (!client.emitter.destroyed) await client.destroy()
+	await pending.value?.catch(() => undefined)
+
+	return {
+		label: `${fromState}/${event}`,
+		subject: { from: fromState, event },
+		observed: { to, outcome, capabilities, emits },
+	}
+}
+
+async function executeClientEvent(
+	client: LSPClient,
+	transport: LSPFixtureTransport,
+	event: LSPClientMatrixEvent,
+	fromState: LSPClientMatrixState,
+	pending: LSPObservation<Promise<void> | undefined>,
+	startSettled: LSPObservation<boolean>,
+	startsBefore: number,
+): Promise<string> {
+	switch (event) {
+		case 'beginStart': {
+			if (fromState === 'starting') {
+				const shared = client.start()
+				return shared === pending.value ? 'shared' : 'unexpected-promise'
+			}
+			if (fromState === 'idle' || fromState === 'closed') {
+				const started = client.start()
+				started.then(
+					() => {
+						startSettled.value = true
+					},
+					() => {
+						startSettled.value = true
+					},
+				)
+				pending.value = started
+				await waitForCondition(
+					'initialize request in flight',
+					() => transport.request(LSP_METHODS.initialize) !== undefined,
+					{ budget: 1_000 },
+				)
+				return fromState === 'idle' ? 'starting' : 'restarting'
+			}
+			try {
+				await client.start()
+				return transport.starts === startsBefore ? 'noop' : 'unexpected-start'
+			} catch (error: unknown) {
+				if (isLSPError(error)) return error.code
+				throw error
+			}
+		}
+		case 'completeStart': {
+			if (fromState !== 'starting') return 'ignored'
+			const request = transport.request(LSP_METHODS.initialize)
+			if (request === undefined) throw new Error('Expected pending initialize request')
+			transport.receive({
+				jsonrpc: '2.0',
+				id: request.id,
+				result: { capabilities: { textDocumentSync: 1 } },
+			})
+			await pending.value
+			return 'started'
+		}
+		case 'openPull': {
+			try {
+				await client.open(
+					{
+						uri: 'file:///workspace/pull.ts',
+						languageId: 'typescript',
+						version: 1,
+						text: 'const x = 1',
+					},
+					{ signal: AbortSignal.timeout(1_000) },
+				)
+				return 'diagnostics'
+			} catch (error: unknown) {
+				if (isLSPError(error)) return error.code
+				throw error
+			}
+		}
+		case 'openPush': {
+			try {
+				await client.open(
+					{
+						uri: 'file:///workspace/push.ts',
+						languageId: 'typescript',
+						version: 1,
+						text: 'const x = 1',
+					},
+					{ signal: AbortSignal.timeout(1_000) },
+				)
+				return 'diagnostics'
+			} catch (error: unknown) {
+				if (isLSPError(error)) return error.code
+				throw error
+			}
+		}
+		case 'closeOpen': {
+			try {
+				await client.close('file:///workspace/open.ts')
+				return 'released'
+			} catch (error: unknown) {
+				if (isLSPError(error)) return error.code
+				throw error
+			}
+		}
+		case 'closeMissing': {
+			try {
+				await client.close('file:///workspace/missing.ts')
+				return 'unexpected-release'
+			} catch (error: unknown) {
+				if (isLSPError(error)) return error.code
+				throw error
+			}
+		}
+		case 'transportExit': {
+			const destroyedBefore = client.emitter.destroyed
+			transport.exit({ code: 1, signal: null })
+			await pending.value?.catch(() => undefined)
+			return destroyedBefore ? 'ignored' : 'exited'
+		}
+		case 'destroy': {
+			await client.destroy()
+			await pending.value?.catch(() => undefined)
+			return 'destroyed'
+		}
+	}
+}
+
+/** Exercises every `(from, event)` pair on real `LSPClient` instances. */
+export async function collectLSPClientTransitionCases(): Promise<readonly MatrixCase[]> {
+	const results: MatrixCase[] = []
+	for (const fromState of LSP_CLIENT_MATRIX_STATES) {
+		for (const event of LSP_CLIENT_MATRIX_EVENTS) {
+			results.push(await runLSPClientTransitionCase(fromState, event))
+		}
+	}
+	return results
+}
+
+/** Clones a `MatrixCase` with one observed outcome value overwritten for negative-control testing. */
+export function cloneMatrixCaseWithObserved(
+	entry: MatrixCase,
+	key: string,
+	value: MatrixValue,
+): MatrixCase {
+	return {
+		...entry,
+		observed: { ...entry.observed, [key]: value },
+	}
+}
+
+/** Owns the live `LSPClient` fixture driven by sequential `StateScenario` transitions. */
+export interface LSPClientScenarioContext {
+	readonly transport: LSPFixtureTransport
+	readonly client: LSPClient
+	readonly pending: LSPObservation<Promise<void> | undefined>
+	readonly settled: LSPObservation<boolean>
+	readonly exits: LSPObservation<number>
+	readonly closed: LSPObservation<boolean>
+}
+
+/** Builds a fresh `LSPClient` scenario context for `executeScenarios`. */
+export function createLSPClientScenarioContext(initialize = true): LSPClientScenarioContext {
+	const transport = new LSPFixtureTransport({
+		initialize,
+		capabilities: {
+			textDocumentSync: 1,
+			diagnosticProvider: { interFileDependencies: false, workspaceDiagnostics: false },
+		},
+		handler: (peer, message) => {
+			if (isJSONRPCRequest(message) && message.method === LSP_METHODS.diagnostic) {
+				peer.receive({
+					jsonrpc: '2.0',
+					id: message.id,
+					result: { kind: 'full', resultId: 'r1', items: [] },
+				})
+			}
+		},
+	})
+	const client = new LSPClient({
+		transport,
+		workspace: 'file:///workspace',
+		timeout: 1_000,
+	})
+	const exits = new LSPObservation(0)
+	client.emitter.on('exit', () => {
+		exits.value += 1
+	})
+	return {
+		transport,
+		client,
+		pending: new LSPObservation<Promise<void> | undefined>(undefined),
+		settled: new LSPObservation(false),
+		exits,
+		closed: new LSPObservation(false),
+	}
+}
+
+async function arrangeScenarioState(
+	context: LSPClientScenarioContext,
+	state: LSPClientMatrixState,
+): Promise<void> {
+	if (state === 'idle') return
+	if (state === 'starting') {
+		const started = context.client.start()
+		started.then(
+			() => {
+				context.settled.value = true
+			},
+			() => {
+				context.settled.value = true
+			},
+		)
+		context.pending.value = started
+		await waitForCondition(
+			'initialize request sent',
+			() => context.transport.request(LSP_METHODS.initialize) !== undefined,
+			{ budget: 1_000 },
+		)
+		return
+	}
+	if (state === 'ready') {
+		await context.client.start()
+		await context.client.open(
+			{
+				uri: 'file:///workspace/open.ts',
+				languageId: 'typescript',
+				version: 1,
+				text: 'const x = 1',
+			},
+			{ signal: AbortSignal.timeout(1_000) },
+		)
+		return
+	}
+	if (state === 'closed') {
+		context.transport.exit({ code: 1, signal: null })
+		context.exits.value = 0
+		context.closed.value = true
+		return
+	}
+	await context.client.destroy()
+}
+
+async function actScenarioEvent(
+	context: LSPClientScenarioContext,
+	event: LSPClientMatrixEvent,
+): Promise<void> {
+	context.exits.value = 0
+	if (event === 'beginStart') {
+		const started = context.client.start()
+		started.then(
+			() => {
+				context.settled.value = true
+			},
+			() => {
+				context.settled.value = true
+			},
+		)
+		context.pending.value = started
+		await waitForCondition(
+			'initialize request sent',
+			() => context.transport.request(LSP_METHODS.initialize) !== undefined,
+			{ budget: 1_000 },
+		).catch(() => undefined)
+		return
+	}
+	if (event === 'completeStart') {
+		const request = context.transport.request(LSP_METHODS.initialize)
+		if (request !== undefined) {
+			context.transport.receive({
+				jsonrpc: '2.0',
+				id: request.id,
+				result: { capabilities: { textDocumentSync: 1 } },
+			})
+		}
+		await context.pending.value?.catch(() => undefined)
+		return
+	}
+	if (event === 'openPull') {
+		await context.client
+			.open(
+				{
+					uri: 'file:///workspace/pull.ts',
+					languageId: 'typescript',
+					version: 1,
+					text: 'const y = 2',
+				},
+				{ signal: AbortSignal.timeout(1_000) },
+			)
+			.catch(() => undefined)
+		return
+	}
+	if (event === 'closeOpen') {
+		await context.client.close('file:///workspace/open.ts').catch(() => undefined)
+		return
+	}
+	if (event === 'transportExit') {
+		context.transport.exit({ code: 1, signal: null })
+		await context.pending.value?.catch(() => undefined)
+		return
+	}
+	if (event === 'destroy') {
+		await context.client.destroy()
+		await context.pending.value?.catch(() => undefined)
+	}
+}
+
+async function assertScenarioState(
+	context: LSPClientScenarioContext,
+	expected: LSPClientMatrixState,
+): Promise<void> {
+	const actual = readObservedClientState(
+		context.client,
+		context.pending.value,
+		context.settled.value,
+		context.exits.value,
+		context.closed.value,
+	)
+	if (actual !== expected) {
+		throw new Error(`Expected LSPClient state ${expected} but observed ${actual}`)
+	}
+	if (!context.client.emitter.destroyed) await context.client.destroy()
+	await context.pending.value?.catch(() => undefined)
+	await waitForDelay(0)
+}
+
+/** Lists sequential statechart scenarios verifying representative LSPClient lifecycle paths. */
+export const LSP_CLIENT_SCENARIOS: ReadonlyArray<
+	StateScenario<LSPClientMatrixState, LSPClientMatrixEvent, LSPClientScenarioContext>
+> = Object.freeze([
+	{
+		transition: {
+			name: 'idle -> beginStart -> starting',
+			from: 'idle',
+			event: 'beginStart',
+			to: 'starting',
+		},
+		arrange: arrangeScenarioState,
+		act: actScenarioEvent,
+		assert: assertScenarioState,
+	},
+	{
+		transition: {
+			name: 'idle -> transportExit -> closed',
+			from: 'idle',
+			event: 'transportExit',
+			to: 'closed',
+		},
+		arrange: arrangeScenarioState,
+		act: actScenarioEvent,
+		assert: assertScenarioState,
+	},
+	{
+		transition: {
+			name: 'idle -> destroy -> destroyed',
+			from: 'idle',
+			event: 'destroy',
+			to: 'destroyed',
+		},
+		arrange: arrangeScenarioState,
+		act: actScenarioEvent,
+		assert: assertScenarioState,
+	},
+	{
+		transition: {
+			name: 'starting -> completeStart -> ready',
+			from: 'starting',
+			event: 'completeStart',
+			to: 'ready',
+		},
+		arrange: arrangeScenarioState,
+		act: actScenarioEvent,
+		assert: assertScenarioState,
+	},
+	{
+		transition: {
+			name: 'starting -> transportExit -> closed',
+			from: 'starting',
+			event: 'transportExit',
+			to: 'closed',
+		},
+		arrange: arrangeScenarioState,
+		act: actScenarioEvent,
+		assert: assertScenarioState,
+	},
+	{
+		transition: {
+			name: 'starting -> destroy -> destroyed',
+			from: 'starting',
+			event: 'destroy',
+			to: 'destroyed',
+		},
+		arrange: arrangeScenarioState,
+		act: actScenarioEvent,
+		assert: assertScenarioState,
+	},
+	{
+		transition: {
+			name: 'ready -> openPull -> ready',
+			from: 'ready',
+			event: 'openPull',
+			to: 'ready',
+		},
+		arrange: arrangeScenarioState,
+		act: actScenarioEvent,
+		assert: assertScenarioState,
+	},
+	{
+		transition: {
+			name: 'ready -> closeOpen -> ready',
+			from: 'ready',
+			event: 'closeOpen',
+			to: 'ready',
+		},
+		arrange: arrangeScenarioState,
+		act: actScenarioEvent,
+		assert: assertScenarioState,
+	},
+	{
+		transition: {
+			name: 'ready -> transportExit -> closed',
+			from: 'ready',
+			event: 'transportExit',
+			to: 'closed',
+		},
+		arrange: arrangeScenarioState,
+		act: actScenarioEvent,
+		assert: assertScenarioState,
+	},
+	{
+		transition: {
+			name: 'ready -> destroy -> destroyed',
+			from: 'ready',
+			event: 'destroy',
+			to: 'destroyed',
+		},
+		arrange: arrangeScenarioState,
+		act: actScenarioEvent,
+		assert: assertScenarioState,
+	},
+	{
+		transition: {
+			name: 'closed -> beginStart -> starting',
+			from: 'closed',
+			event: 'beginStart',
+			to: 'starting',
+		},
+		arrange: arrangeScenarioState,
+		act: actScenarioEvent,
+		assert: assertScenarioState,
+	},
+	{
+		transition: {
+			name: 'closed -> destroy -> destroyed',
+			from: 'closed',
+			event: 'destroy',
+			to: 'destroyed',
+		},
+		arrange: arrangeScenarioState,
+		act: actScenarioEvent,
+		assert: assertScenarioState,
+	},
+	{
+		transition: {
+			name: 'destroyed -> beginStart -> destroyed',
+			from: 'destroyed',
+			event: 'beginStart',
+			to: 'destroyed',
+		},
+		arrange: arrangeScenarioState,
+		act: actScenarioEvent,
+		assert: assertScenarioState,
+	},
+])

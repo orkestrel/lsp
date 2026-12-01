@@ -30,18 +30,18 @@ describe('LSP method conformance', () => {
 		)
 	})
 
-	it.each(CONFORMANCE_METHODS)('$symbol matches the metaModel method', (row) => {
+	it.each(CONFORMANCE_METHODS)('`$symbol` matches the metaModel method', (row) => {
 		expect(readConformanceDrift(row.symbol, row.local, 'metaModel', row.model)).toBeUndefined()
 	})
 
-	it.each(CONFORMANCE_METHODS)('$symbol matches the metaModel direction', (row) => {
+	it.each(CONFORMANCE_METHODS)('`$symbol` matches the metaModel direction', (row) => {
 		expect(
 			readConformanceDrift(row.symbol, row.expected, 'metaModel messageDirection', row.direction),
 		).toBeUndefined()
 	})
 
 	it.each(CONFORMANCE_METHODS.filter((row) => row.installed !== undefined))(
-		'$symbol matches the installed method namespace',
+		'`$symbol` matches the installed method namespace',
 		(row) => {
 			expect(
 				readConformanceDrift(row.symbol, row.model, 'installed', row.installed),
@@ -61,11 +61,11 @@ describe('LSP numeral conformance', () => {
 		)
 	})
 
-	it.each(CONFORMANCE_NUMERALS)('$symbol matches the installed namespace', (row) => {
+	it.each(CONFORMANCE_NUMERALS)('`$symbol` matches the installed namespace', (row) => {
 		expect(readConformanceDrift(row.symbol, row.local, 'installed', row.installed)).toBeUndefined()
 	})
 
-	it.each(CONFORMANCE_NUMERALS)('$symbol matches the metaModel enumeration', (row) => {
+	it.each(CONFORMANCE_NUMERALS)('`$symbol` matches the metaModel enumeration', (row) => {
 		expect(readConformanceDrift(row.symbol, row.local, 'metaModel', row.model)).toBeUndefined()
 	})
 })
@@ -81,11 +81,11 @@ describe('LSP value conformance', () => {
 		).toStrictEqual(new Set(LSP_ENCODINGS.map((encoding) => `LSP_ENCODINGS.${encoding}`)))
 	})
 
-	it.each(CONFORMANCE_VALUES)('$symbol matches the installed namespace', (row) => {
+	it.each(CONFORMANCE_VALUES)('`$symbol` matches the installed namespace', (row) => {
 		expect(readConformanceDrift(row.symbol, row.local, 'installed', row.installed)).toBeUndefined()
 	})
 
-	it.each(CONFORMANCE_VALUES)('$symbol matches the metaModel enumeration', (row) => {
+	it.each(CONFORMANCE_VALUES)('`$symbol` matches the metaModel enumeration', (row) => {
 		expect(readConformanceDrift(row.symbol, row.local, 'metaModel', row.model)).toBeUndefined()
 	})
 })
@@ -158,7 +158,7 @@ describe('LSP structure conformance', () => {
 		)
 	})
 
-	it.each(CONFORMANCE_STRUCTURES)('$symbol exists in the named metaModel structure', (row) => {
+	it.each(CONFORMANCE_STRUCTURES)('`$symbol` exists in the named metaModel structure', (row) => {
 		expect(
 			readConformanceDrift(
 				row.symbol,
@@ -169,14 +169,14 @@ describe('LSP structure conformance', () => {
 		).toBeUndefined()
 	})
 
-	it.each(CONFORMANCE_STRUCTURES)('$symbol matches metaModel requiredness', (row) => {
+	it.each(CONFORMANCE_STRUCTURES)('`$symbol` matches metaModel requiredness', (row) => {
 		expect(
 			readConformanceDrift(row.symbol, row.optional, 'metaModel optional', row.authority?.optional),
 		).toBeUndefined()
 	})
 
 	it.each(CONFORMANCE_STRUCTURES.filter((row) => row.base !== undefined))(
-		'$symbol matches the metaModel base type',
+		'`$symbol` matches the metaModel base type',
 		(row) => {
 			expect(
 				readConformanceDrift(row.symbol, row.base, 'metaModel base', row.authority?.base),
@@ -206,14 +206,14 @@ describe('LSP guard conformance', () => {
 		)
 	})
 
-	it.each(CONFORMANCE_GUARDS)('$symbol accepts an authority-shaped value', (row) => {
+	it.each(CONFORMANCE_GUARDS)('`$symbol` accepts an authority-shaped value', (row) => {
 		expect(
 			readConformanceDrift(row.symbol, row.local(row.value), 'metaModel shape', true),
 		).toBeUndefined()
 	})
 
 	it.each(CONFORMANCE_GUARDS.filter((row) => row.installed !== undefined))(
-		'$symbol matches the installed executable guard',
+		'`$symbol` matches the installed executable guard',
 		(row) => {
 			expect(
 				readConformanceDrift(row.symbol, row.installed?.(row.value), 'installed guard', true),
