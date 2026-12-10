@@ -1,4 +1,4 @@
-import type { LSPDecodeState } from '@src/core'
+import type { LSPChainInterface, LSPDecodeState } from '@src/core'
 import { LSPChain } from '@src/core'
 import { describe, expect, it } from 'vitest'
 
@@ -104,7 +104,7 @@ describe('LSPChain', () => {
 	it('yields each node newest first and remains done after exhaustion', () => {
 		const first: LSPDecodeState = { bytes: Uint8Array.of(1), size: 1 }
 		const last: LSPDecodeState = { bytes: Uint8Array.of(2), previous: first, size: 2 }
-		const chain = new LSPChain(last)
+		const chain: LSPChainInterface = new LSPChain(last)
 		expect(chain[Symbol.iterator]()).toBe(chain)
 		expect(chain.next()).toEqual({ done: false, value: last })
 		expect(chain.next()).toEqual({ done: false, value: first })

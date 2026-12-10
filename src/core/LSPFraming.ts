@@ -1,18 +1,36 @@
 import type { JSONRPCMessage } from '@orkestrel/jsonrpc'
-import type { LSPDecodeState } from './types.js'
+import type { LSPDecodeState, LSPFramingInterface } from './types.js'
 import { LSP_HEADER_LIMIT } from './constants.js'
 import { LSPError } from './errors.js'
 import { readLSPBody, readLSPHeader, scanLSPBoundary } from './helpers.js'
 import { LSPChain } from './LSPChain.js'
 
-/** Advances one decode call through its complete frames and retained remainder. */
-export class LSPFraming implements IterableIterator<JSONRPCMessage> {
+/**
+ * Advances one decode call through its complete frames and retained remainder.
+ *
+ * @remarks
+ * Each instance owns one decode call and records the messages it yields, so a framing failure
+ * carries them as `LSPErrorContext.messages`.
+ *
+ * @example Frame one decode call
+ * ```ts
+ * import type { LSPDecodeState } from '@orkestrel/lsp'
+ * import { buildLSPSegment, LSPFraming } from '@orkestrel/lsp'
+ *
+ * declare const previous: LSPDecodeState | undefined
+ * declare const chunk: Uint8Array
+ *
+ * const framing = new LSPFraming(buildLSPSegment(previous, chunk))
+ * const messages = [...framing]
+ * const retained = framing.state
+ * ```
+ */
+export class LSPFraming implements LSPFramingInterface {
 	#state: LSPDecodeState | undefined
-	readonly #messages: readonly JSONRPCMessage[]
+	readonly #messages: JSONRPCMessage[] = []
 
-	constructor(state: LSPDecodeState | undefined, messages: readonly JSONRPCMessage[]) {
+	constructor(state: LSPDecodeState | undefined) {
 		this.#state = state
-		this.#messages = messages
 	}
 
 	get state(): LSPDecodeState | undefined {
@@ -37,6 +55,7 @@ export class LSPFraming implements IterableIterator<JSONRPCMessage> {
 			const bytes = joined.slice(frameEnd)
 			this.#state = { bytes, size: bytes.byteLength }
 		}
+		this.#messages.push(message)
 		return { done: false, value: message }
 	}
 

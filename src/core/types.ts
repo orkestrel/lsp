@@ -424,6 +424,146 @@ export type LSPDecodeState =
 			readonly length: number
 	  }
 
+/**
+ * Defines the iterator that walks retained decode segments newest first and copies their bytes in
+ * arrival order.
+ *
+ * @remarks
+ * Each instance owns one traversal over the segment chain of one {@link LSPDecodeState}. Build a
+ * fresh instance for each iteration, `join`, or `tail`; a traversal that has yielded or copied
+ * segments continues from where it stopped.
+ */
+export interface LSPChainInterface extends IterableIterator<LSPDecodeState> {
+	/**
+	 * Yields the next segment, newest first, or reports exhaustion.
+	 *
+	 * @returns The next retained segment, or a `done` result once every segment has been yielded.
+	 */
+	next(): IteratorResult<LSPDecodeState, undefined>
+	/**
+	 * Flattens the remaining segments into an owned buffer at their original offsets.
+	 *
+	 * @returns A new buffer holding the retained bytes in arrival order.
+	 */
+	join(): Uint8Array
+	/**
+	 * Takes at most the requested final bytes of the retained bytes.
+	 *
+	 * @param count - The number of final bytes to take; a count above the retained size takes every
+	 * retained byte.
+	 * @returns A new buffer holding the final bytes in arrival order.
+	 */
+	tail(count: number): Uint8Array
+}
+
+/**
+ * Defines the iterator that yields each complete frame of one decode call as a message.
+ *
+ * @remarks
+ * Each instance owns one decode call and is built over the retained remainder of the previous
+ * call, or `undefined` when none remains. Iterate it to exhaustion, then read `state` for the
+ * remainder to retain for the next call. `state` is `undefined` once every received byte has been
+ * consumed, and it advances as each frame is yielded. The instance records the messages it has
+ * yielded, and a framing failure carries them as `LSPErrorContext.messages` so a caller keeps the
+ * messages that arrived before the failing frame. An exhausted iterator never resumes; a further
+ * call to `next` reports `done` until a fresh instance is built over the retained `state`.
+ */
+export interface LSPFramingInterface extends IterableIterator<JSONRPCMessage> {
+	/** Reads the bytes retained after the frames yielded so far. */
+	readonly state: LSPDecodeState | undefined
+	/**
+	 * Yields the next complete frame as a message, or reports that no further complete frame is held.
+	 *
+	 * @returns The next decoded message, or a `done` result when the retained bytes hold no further
+	 * complete frame.
+	 * @throws An `LSPError`. Thrown when a header exceeds the header limit or is malformed, or a body
+	 * is not valid UTF-8, coded `framing`; and when a body is not JSON or not a JSON-RPC message,
+	 * coded `protocol`.
+	 * @remarks A header or body that has not yet fully arrived is not a failure: the call reports
+	 * `done` and `state` retains the bytes for the next decode call.
+	 */
+	next(): IteratorResult<JSONRPCMessage, undefined>
+}
+
+/**
+ * Describes the diagnostics a server reported for one document and the result identifier that
+ * names that report.
+ */
+export interface LSPDiagnosticEntry {
+	readonly resultId: string
+	readonly diagnostics: readonly LSPDiagnostic[]
+}
+
+/**
+ * Defines the state one client generation owns: its decoder, capabilities, open documents, and
+ * recorded diagnostic results.
+ *
+ * @remarks
+ * Each instance serves one client generation and holds no transport. A new generation builds a
+ * fresh session, so a retired generation's bytes, capabilities, and documents never reach the one
+ * that replaced it.
+ */
+export interface LSPSessionInterface {
+	/**
+	 * Holds the server capabilities accepted from the initialize result, or `undefined` before one
+	 * was accepted.
+	 *
+	 * @remarks The implementation stores a frozen shallow copy of each accepted value, so a later
+	 * mutation of the accepted record cannot reach the session.
+	 */
+	readonly capabilities: LSPServerCapabilities | undefined
+	/**
+	 * Accepts the server capabilities from the initialize result, replacing any earlier acceptance.
+	 *
+	 * @param capabilities - The capabilities the server reported.
+	 * @remarks The session stores a frozen shallow copy, so `capabilities` reads the copy and never
+	 * the argument.
+	 */
+	accept(capabilities: LSPServerCapabilities): void
+	/** Lists the document URIs this generation opened and has not released. */
+	readonly documents: ReadonlySet<LSPDocumentURI>
+	/** Maps each document URI to the diagnostics last recorded for it. */
+	readonly diagnostics: ReadonlyMap<LSPDocumentURI, LSPDiagnosticEntry>
+	/**
+	 * Appends received bytes and returns every message they complete.
+	 *
+	 * @param chunk - The bytes received from the transport.
+	 * @returns The messages the chunk completed, in arrival order; empty when no frame completed.
+	 * @throws An `LSPError`. Thrown when the bytes violate the base-protocol framing, coded
+	 * `framing`; and when a body is not JSON or not a JSON-RPC message, coded `protocol`. The
+	 * retained bytes are discarded before it rethrows.
+	 * @remarks An incomplete trailing frame is retained and continues with the next call.
+	 */
+	decode(chunk: Uint8Array): readonly JSONRPCMessage[]
+	/**
+	 * Marks a document URI as owned by this generation.
+	 *
+	 * @param uri - The document URI to own.
+	 * @throws An `LSPError`. Thrown when the URI is already open, coded `duplicate`; and when the
+	 * accepted capabilities do not support document open and close, coded `protocol`.
+	 */
+	open(uri: LSPDocumentURI): void
+	/**
+	 * Releases a document URI, and does nothing when the URI is not open.
+	 *
+	 * @param uri - The document URI to release.
+	 */
+	release(uri: LSPDocumentURI): void
+	/**
+	 * Records the diagnostics a server reported for a document, replacing any earlier entry for it.
+	 *
+	 * @param uri - The document URI the report describes.
+	 * @param entry - The result identifier and the diagnostics the report carried.
+	 */
+	record(uri: LSPDocumentURI, entry: LSPDiagnosticEntry): void
+	/**
+	 * Forgets the diagnostics recorded for a document, and does nothing when none were recorded.
+	 *
+	 * @param uri - The document URI whose recorded entry to remove.
+	 */
+	forget(uri: LSPDocumentURI): void
+}
+
 /** Configures an {@link LSPError} instance. */
 export interface LSPErrorOptions {
 	readonly code: LSPErrorCode

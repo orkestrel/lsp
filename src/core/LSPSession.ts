@@ -1,40 +1,55 @@
 import type { JSONRPCMessage } from '@orkestrel/jsonrpc'
 import type {
 	LSPDecodeState,
-	LSPDiagnostic,
+	LSPDiagnosticEntry,
 	LSPDocumentURI,
 	LSPServerCapabilities,
+	LSPSessionInterface,
 } from './types.js'
 import { LSPError } from './errors.js'
 import { parseLSPMessages } from './parsers.js'
 import { isLSPTextDocumentSyncOptions } from './validators.js'
 
-/** Owns one client generation's decoder, capabilities, documents, and diagnostic results. */
-export class LSPSession {
+/**
+ * Owns one client generation's decoder, capabilities, documents, and diagnostic results.
+ *
+ * @remarks
+ * Each instance serves one client generation and holds no transport.
+ *
+ * @example Own one client generation
+ * ```ts
+ * import { LSPSession } from '@orkestrel/lsp'
+ *
+ * const session = new LSPSession()
+ * const uri = 'file:///document.ts'
+ *
+ * session.accept({ textDocumentSync: 1 })
+ * session.open(uri)
+ * session.record(uri, { resultId: 'first', diagnostics: [] })
+ * const entry = session.diagnostics.get(uri)
+ * session.forget(uri)
+ * session.release(uri)
+ * ```
+ */
+export class LSPSession implements LSPSessionInterface {
 	#state: LSPDecodeState | undefined
 	#capabilities: LSPServerCapabilities | undefined
 	readonly #documents = new Set<LSPDocumentURI>()
-	readonly #diagnostics = new Map<
-		LSPDocumentURI,
-		{ readonly resultId: string; readonly diagnostics: readonly LSPDiagnostic[] }
-	>()
+	readonly #diagnostics = new Map<LSPDocumentURI, LSPDiagnosticEntry>()
 
 	get capabilities(): LSPServerCapabilities | undefined {
 		return this.#capabilities
 	}
 
-	set capabilities(value: LSPServerCapabilities) {
-		this.#capabilities = Object.freeze({ ...value })
+	accept(capabilities: LSPServerCapabilities): void {
+		this.#capabilities = Object.freeze({ ...capabilities })
 	}
 
 	get documents(): ReadonlySet<LSPDocumentURI> {
 		return this.#documents
 	}
 
-	get diagnostics(): ReadonlyMap<
-		LSPDocumentURI,
-		{ readonly resultId: string; readonly diagnostics: readonly LSPDiagnostic[] }
-	> {
+	get diagnostics(): ReadonlyMap<LSPDocumentURI, LSPDiagnosticEntry> {
 		return this.#diagnostics
 	}
 
@@ -72,12 +87,11 @@ export class LSPSession {
 		this.#documents.delete(uri)
 	}
 
-	record(
-		uri: LSPDocumentURI,
-		resultId: string | undefined,
-		diagnostics: readonly LSPDiagnostic[],
-	): void {
-		if (resultId === undefined) this.#diagnostics.delete(uri)
-		else this.#diagnostics.set(uri, { resultId, diagnostics })
+	record(uri: LSPDocumentURI, entry: LSPDiagnosticEntry): void {
+		this.#diagnostics.set(uri, entry)
+	}
+
+	forget(uri: LSPDocumentURI): void {
+		this.#diagnostics.delete(uri)
 	}
 }

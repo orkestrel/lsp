@@ -233,7 +233,7 @@ export class LSPClient implements LSPClientInterface {
 			const session = this.#session
 			if (session === undefined)
 				throw new LSPError('The LSP transport is closed', { code: 'closed' })
-			session.capabilities = result.capabilities
+			session.accept(result.capabilities)
 			this.#lifecycle = { phase: 'ready', generation }
 		} catch (error) {
 			if (this.#ownsGeneration(generation)) {
@@ -293,11 +293,15 @@ export class LSPClient implements LSPClientInterface {
 					code: 'protocol',
 					context: { value: result },
 				})
-			session.record(document.uri, result.resultId, previous.diagnostics)
+			session.record(document.uri, {
+				resultId: result.resultId,
+				diagnostics: previous.diagnostics,
+			})
 			return previous.diagnostics
 		}
 		const diagnostics = Object.freeze([...result.items])
-		session.record(document.uri, result.resultId, diagnostics)
+		if (result.resultId === undefined) session.forget(document.uri)
+		else session.record(document.uri, { resultId: result.resultId, diagnostics })
 		return diagnostics
 	}
 

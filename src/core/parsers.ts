@@ -29,8 +29,7 @@ export function parseLSPMessages(
 	chunk: Uint8Array,
 	state?: LSPDecodeState,
 ): readonly [messages: readonly JSONRPCMessage[], state: LSPDecodeState | undefined] {
-	const messages: JSONRPCMessage[] = []
-	const framing = new LSPFraming(buildLSPSegment(state, chunk), messages)
-	for (const message of framing) messages.push(message)
+	const framing = new LSPFraming(buildLSPSegment(state, chunk))
+	const messages = [...framing]
 	return [messages, framing.state]
 }

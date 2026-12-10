@@ -1,4 +1,4 @@
-import type { LSPDecodeState } from './types.js'
+import type { LSPChainInterface, LSPDecodeState } from './types.js'
 
 /**
  * Walks retained decode segments newest first and copies their bytes in arrival order.
@@ -12,7 +12,7 @@ import type { LSPDecodeState } from './types.js'
  * const overlap = new LSPChain(state).tail(3)
  * ```
  */
-export class LSPChain implements IterableIterator<LSPDecodeState> {
+export class LSPChain implements LSPChainInterface {
 	readonly #head: LSPDecodeState
 	#cursor: LSPDecodeState | undefined
 
@@ -42,7 +42,11 @@ export class LSPChain implements IterableIterator<LSPDecodeState> {
 		return joined
 	}
 
-	/** Takes at most the requested final bytes, refusing a negative allocation length. */
+	/**
+	 * Takes at most the requested final bytes of the retained bytes.
+	 *
+	 * @remarks A negative count is refused by the native `RangeError` the buffer allocation throws.
+	 */
 	tail(count: number): Uint8Array {
 		const size = Math.min(count, this.#head.size)
 		const tail = new Uint8Array(size)
