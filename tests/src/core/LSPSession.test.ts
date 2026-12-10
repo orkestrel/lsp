@@ -1,4 +1,5 @@
-import type { LSPSessionInterface } from '@src/core'
+import type { JSONRPCMessage } from '@orkestrel/jsonrpc'
+import type { LSPServerCapabilities, LSPSessionInterface } from '@src/core'
 import { encodeLSPMessage, LSPError } from '@src/core'
 import { LSPSession } from '../../../src/core/LSPSession.js'
 import { describe, expect, it } from 'vitest'
@@ -6,7 +7,7 @@ import { describe, expect, it } from 'vitest'
 describe('LSPSession', () => {
 	it('retains split bytes and resets the decoder after a refusal', () => {
 		const session: LSPSessionInterface = new LSPSession()
-		const message = { jsonrpc: '2.0', method: 'initialized' } as const
+		const message: JSONRPCMessage = { jsonrpc: '2.0', method: 'initialized' }
 		const bytes = encodeLSPMessage(message)
 		expect(session.decode(bytes.subarray(0, 10))).toEqual([])
 		expect(session.decode(bytes.subarray(10))).toEqual([message])
@@ -17,7 +18,7 @@ describe('LSPSession', () => {
 
 	it('owns capability snapshots and keeps document ownership separate from result retention', () => {
 		const session: LSPSessionInterface = new LSPSession()
-		const capabilities = { textDocumentSync: 1 } as const
+		const capabilities: LSPServerCapabilities = { textDocumentSync: 1 }
 		expect(session.capabilities).toBeUndefined()
 		session.accept(capabilities)
 		expect(session.capabilities).toEqual(capabilities)

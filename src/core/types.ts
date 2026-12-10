@@ -452,6 +452,9 @@ export interface LSPChainInterface extends IterableIterator<LSPDecodeState> {
 	 * @param count - The number of final bytes to take; a count above the retained size takes every
 	 * retained byte.
 	 * @returns A new buffer holding the final bytes in arrival order.
+	 * @throws A `RangeError`. Thrown when `count` is negative, by the buffer allocation.
+	 * @remarks A negative count is refused by the native `RangeError` the buffer allocation throws;
+	 * the traversal is not advanced.
 	 */
 	tail(count: number): Uint8Array
 }
@@ -488,6 +491,10 @@ export interface LSPFramingInterface extends IterableIterator<JSONRPCMessage> {
 /**
  * Describes the diagnostics a server reported for one document and the result identifier that
  * names that report.
+ *
+ * @remarks
+ * `resultId` mirrors the LSP protocol field `DocumentDiagnosticReport.resultId`; the name is the
+ * protocol's own, so it keeps its compound form.
  */
 export interface LSPDiagnosticEntry {
 	readonly resultId: string

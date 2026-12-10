@@ -20,6 +20,7 @@ import type {
 	LSPPending,
 	LSPPositionEncoding,
 	LSPServerCapabilities,
+	LSPSessionInterface,
 	LSPTextDocumentItem,
 	LSPTransportInterface,
 } from './types.js'
@@ -87,7 +88,7 @@ export class LSPClient implements LSPClientInterface {
 	readonly #error: (error: unknown) => void
 	readonly #pending = new Map<JSONRPCId, LSPPending<unknown> & { readonly method: string }>()
 	readonly #publications = new Map<LSPDocumentURI, LSPPending<readonly LSPDiagnostic[]>>()
-	#session: LSPSession | undefined
+	#session: LSPSessionInterface | undefined
 	#nextId = 0
 	#generation = 0
 	#lifecycle: LSPClientLifecycle = { phase: 'idle' }
