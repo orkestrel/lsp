@@ -1650,4 +1650,156 @@ describe('LSPClient', () => {
 		expect(caught).toBeInstanceOf(LSPError)
 		await client.destroy()
 	})
+
+	it('closes a late-started transport when destroy finished before start resolved', async () => {
+		const transport = new LSPFixtureTransport({ defer: true })
+		const client = new LSPClient({ transport, workspace: 'file:///workspace' })
+		const starting = client.start()
+		starting.catch(() => {})
+		await waitForDelay()
+
+		await client.destroy()
+		const closesBeforeRelease = transport.closes
+		transport.release()
+
+		await expect(starting).rejects.toMatchObject({ code: 'closed' })
+		expect(transport.closes).toBeGreaterThan(closesBeforeRelease)
+		expect(transport.operations.at(-1)).toBe('close')
+	})
+
+	it('keeps a replacement generation document open when a stale close settles later', async () => {
+		const uri = 'file:///workspace/stale-close.ts'
+		const closeGate = Promise.withResolvers<void>()
+		const closes = new LSPObservation<number>(0)
+		const transport = new LSPFixtureTransport({
+			handler: async (_peer, message) => {
+				if ('method' in message && message.method === LSP_METHODS.close) {
+					closes.value += 1
+					if (closes.value === 1) await closeGate.promise
+				}
+			},
+		})
+		const client = new LSPClient({ transport, workspace: 'file:///workspace' })
+		await client.start()
+		const firstOpen = client.open(
+			{ uri, languageId: 'typescript', version: 1, text: '' },
+			{ signal: new AbortController().signal },
+		)
+		firstOpen.catch(() => {})
+		const closing = client.close(uri)
+		await waitForDelay()
+
+		transport.exit({ code: 1, signal: null })
+		await expect(firstOpen).rejects.toMatchObject({ code: 'closed' })
+		await client.start()
+		const secondOpen = client.open(
+			{ uri, languageId: 'typescript', version: 2, text: '' },
+			{ signal: new AbortController().signal },
+		)
+		await waitForDelay()
+
+		closeGate.resolve()
+		await closing
+		transport.receive({
+			jsonrpc: '2.0',
+			method: LSP_METHODS.publish,
+			params: { uri, diagnostics: [] },
+		})
+
+		await expect(secondOpen).resolves.toEqual([])
+		await expect(client.close(uri)).resolves.toBeUndefined()
+		await client.destroy()
+	})
+
+	it('keeps a replacement push open intact when a stale open write rejects later', async () => {
+		const uri = 'file:///workspace/stale-push-open.ts'
+		const openGate = Promise.withResolvers<void>()
+		const opens = new LSPObservation<number>(0)
+		const transport = new LSPFixtureTransport({
+			handler: async (_peer, message) => {
+				if ('method' in message && message.method === LSP_METHODS.open) {
+					opens.value += 1
+					if (opens.value === 1) await openGate.promise
+				}
+			},
+		})
+		const client = new LSPClient({ transport, workspace: 'file:///workspace' })
+		await client.start()
+		const firstOpen = client.open(
+			{ uri, languageId: 'typescript', version: 1, text: '' },
+			{ signal: new AbortController().signal },
+		)
+		firstOpen.catch(() => {})
+		await waitForDelay()
+
+		transport.exit({ code: 1, signal: null })
+		await expect(firstOpen).rejects.toMatchObject({ code: 'closed' })
+		await client.start()
+		const secondOpen = client.open(
+			{ uri, languageId: 'typescript', version: 2, text: '' },
+			{ signal: new AbortController().signal },
+		)
+		await waitForDelay()
+
+		openGate.reject(new Error('stale open write failed'))
+		await waitForDelay()
+		transport.receive({
+			jsonrpc: '2.0',
+			method: LSP_METHODS.publish,
+			params: { uri, diagnostics: [] },
+		})
+
+		await expect(secondOpen).resolves.toEqual([])
+		await expect(client.close(uri)).resolves.toBeUndefined()
+		await client.destroy()
+	})
+
+	it('keeps a replacement pull open intact when a stale open write rejects later', async () => {
+		const uri = 'file:///workspace/stale-pull-open.ts'
+		const openGate = Promise.withResolvers<void>()
+		const opens = new LSPObservation<number>(0)
+		const transport = new LSPFixtureTransport({
+			capabilities: {
+				textDocumentSync: 1,
+				diagnosticProvider: { interFileDependencies: false, workspaceDiagnostics: false },
+			},
+			handler: async (peer, message) => {
+				if ('method' in message && message.method === LSP_METHODS.open) {
+					opens.value += 1
+					if (opens.value === 1) await openGate.promise
+				}
+				if (isJSONRPCRequest(message) && message.method === LSP_METHODS.diagnostic) {
+					peer.receive({
+						jsonrpc: '2.0',
+						id: message.id,
+						result: { kind: 'full', items: [] },
+					})
+				}
+			},
+		})
+		const client = new LSPClient({ transport, workspace: 'file:///workspace' })
+		await client.start()
+		const firstOpen = client.open(
+			{ uri, languageId: 'typescript', version: 1, text: '' },
+			{ signal: new AbortController().signal },
+		)
+		firstOpen.catch(() => {})
+		await waitForDelay()
+
+		transport.exit({ code: 1, signal: null })
+		await client.start()
+		await expect(
+			client.open(
+				{ uri, languageId: 'typescript', version: 2, text: '' },
+				{ signal: new AbortController().signal },
+			),
+		).resolves.toEqual([])
+
+		openGate.reject(new Error('stale pull open write failed'))
+		await expect(firstOpen).rejects.toMatchObject({ code: 'closed' })
+		await waitForDelay()
+
+		await expect(client.close(uri)).resolves.toBeUndefined()
+		await client.destroy()
+	})
 })

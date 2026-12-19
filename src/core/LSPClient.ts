@@ -158,14 +158,15 @@ export class LSPClient implements LSPClientInterface {
 			throw new LSPError('The LSP client is closed', { code: 'closed' })
 		session.open(document.uri)
 		if (session.capabilities?.diagnosticProvider !== undefined)
-			return this.#openPull(document, signal)
-		return this.#openPush(document, signal)
+			return this.#openPull(session, document, signal)
+		return this.#openPush(session, document, signal)
 	}
 
 	async close(uri: LSPDocumentURI): Promise<void> {
-		if (this.#lifecycle.phase !== 'ready')
+		const session = this.#session
+		if (this.#lifecycle.phase !== 'ready' || session === undefined)
 			throw new LSPError('The LSP client is closed', { code: 'closed' })
-		if (!this.#session?.documents.has(uri))
+		if (!session.documents.has(uri))
 			throw new LSPError('The document URI is not open', {
 				code: 'protocol',
 				context: { value: uri },
@@ -175,7 +176,8 @@ export class LSPClient implements LSPClientInterface {
 			method: LSP_METHODS.close,
 			params: { textDocument: { uri } },
 		})
-		this.#session?.release(uri)
+		session.release(uri)
+		if (this.#session !== session) return
 		this.#settlePublication(
 			uri,
 			new LSPError('The document was closed before diagnostics arrived', {
@@ -206,9 +208,13 @@ export class LSPClient implements LSPClientInterface {
 			if (this.#ownsGeneration(generation)) this.#lifecycle = { phase: 'closed' }
 			throw new LSPError('The LSP transport could not start', { code: 'spawn', cause })
 		}
+		if (!this.#ownsGeneration(generation)) {
+			if (this.#lifecycle.phase === 'destroying' || this.#lifecycle.phase === 'destroyed') {
+				await this.#closeTransport()
+			}
+			throw new LSPError('The LSP transport is closed', { code: 'closed' })
+		}
 		try {
-			if (!this.#ownsGeneration(generation))
-				throw new LSPError('The LSP transport is closed', { code: 'closed' })
 			const params = {
 				processId: null,
 				rootUri: this.#workspace,
@@ -248,6 +254,7 @@ export class LSPClient implements LSPClientInterface {
 	}
 
 	async #openPull(
+		session: LSPSessionInterface,
 		document: LSPTextDocumentItem,
 		signal: AbortSignal,
 	): Promise<readonly LSPDiagnostic[]> {
@@ -258,7 +265,7 @@ export class LSPClient implements LSPClientInterface {
 				params: { textDocument: document },
 			})
 		} catch (error) {
-			this.#session?.release(document.uri)
+			session.release(document.uri)
 			throw error
 		}
 		if (signal.aborted)
@@ -271,8 +278,7 @@ export class LSPClient implements LSPClientInterface {
 				code: 'aborted',
 				cause: this.#signal.reason,
 			})
-		const session = this.#session
-		if (session?.capabilities === undefined)
+		if (this.#session !== session || session.capabilities === undefined)
 			throw new LSPError('The LSP transport is closed', { code: 'closed' })
 		const previous = session.diagnostics.get(document.uri)
 		const params = {
@@ -309,10 +315,15 @@ export class LSPClient implements LSPClientInterface {
 	// The publication promise is returned before the open write settles, so the caller adopts it
 	// on the same turn it is registered: a drain, an abort, or the write's own failure settles the
 	// caller instead of rejecting a promise nothing observes while the write is still in flight.
-	#openPush(document: LSPTextDocumentItem, signal: AbortSignal): Promise<readonly LSPDiagnostic[]> {
+	#openPush(
+		session: LSPSessionInterface,
+		document: LSPTextDocumentItem,
+		signal: AbortSignal,
+	): Promise<readonly LSPDiagnostic[]> {
 		const publication = Promise.withResolvers<readonly LSPDiagnostic[]>()
 		const abort = this.#abortPublication.bind(this, document.uri, signal)
-		this.#publications.set(document.uri, { ...publication, signal, abort })
+		const entry: LSPPending<readonly LSPDiagnostic[]> = { ...publication, signal, abort }
+		this.#publications.set(document.uri, entry)
 		signal.addEventListener('abort', abort, { once: true })
 		if (signal.aborted) abort()
 		void this.#write({
@@ -320,8 +331,10 @@ export class LSPClient implements LSPClientInterface {
 			method: LSP_METHODS.open,
 			params: { textDocument: document },
 		}).catch((error: unknown) => {
-			this.#settlePublication(document.uri, error, true)
-			this.#session?.release(document.uri)
+			const active = this.#publications.get(document.uri)
+			if (active === entry) this.#settlePublication(document.uri, error, true)
+			if (this.#session !== session || active === undefined || active === entry)
+				session.release(document.uri)
 		})
 		return publication.promise
 	}
