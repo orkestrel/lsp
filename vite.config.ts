@@ -332,6 +332,24 @@ export function integration(override?: UserConfig): UserConfig {
 	return mergeOverride(project, override)
 }
 
+// The laws this package states about its own real tree.
+// Standalone Node proof; reads the tree without a build, install, or service.
+export function tree(override?: UserConfig): UserConfig {
+	const project: UserConfig = {
+		resolve,
+		test: {
+			name: { label: 'tree', color: 'magenta' },
+			include: ['tests/tree.test.ts'],
+			setupFiles: ['./tests/setup.ts', './tests/setupServer.ts'],
+			pool: 'threads',
+			isolate: false,
+			environment: 'node',
+			browser: { enabled: false },
+		},
+	}
+	return mergeOverride(project, override)
+}
+
 // A workbench, not a proof. No gate selects this project. Run in test mode by the
 // `test:probe` script, it collects `tmp/probes/**/*.test.ts`. Run in benchmark mode by the
 // `test:bench` script, it collects `*.bench.ts` files under `tmp/probes` and `tests`, other
@@ -369,6 +387,7 @@ export default defineConfig({
 			setup,
 			guides,
 			conformance,
+			tree,
 			distribution,
 			integration,
 			probe,

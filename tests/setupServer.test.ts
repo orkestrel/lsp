@@ -2,7 +2,7 @@ import type { JSONRPCMessage } from '@orkestrel/jsonrpc'
 import { encodeLSPMessage, LSP_METHODS } from '@src/core'
 import { createScratch, destroyScratch } from '@orkestrel/test/server'
 import { spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parseSync } from 'vite'
 import { describe, expect, it } from 'vitest'
@@ -25,6 +25,7 @@ import {
 	isSyntaxNode,
 	META_MODEL_DIGEST,
 	META_MODEL_PATH,
+	PACKAGE_ROOT,
 	readConformanceDrift,
 	readDeclaredDependency,
 	readEnumeration,
@@ -48,6 +49,8 @@ import {
 	readStructure,
 	runLSPClientTransitionCase,
 	throwTransportListenerFault,
+	TLA_CASES,
+	TLA_DIRECTORY,
 	waitForReaped,
 	WORKSPACE_MANIFEST_PATH,
 	WORKSPACE_PATH,
@@ -286,5 +289,21 @@ describe('matrix verification helpers', () => {
 		expect(context.client.capabilities).toBeUndefined()
 		expect(context.exits.value).toBe(0)
 		await context.client.destroy()
+	})
+})
+
+describe('TLA_CASES', () => {
+	it('freezes TLA_CASES with one control per invariant and resolves existing fixture directories', () => {
+		expect(Object.isFrozen(TLA_CASES)).toBe(true)
+		expect(existsSync(PACKAGE_ROOT)).toBe(true)
+		expect(existsSync(TLA_DIRECTORY)).toBe(true)
+		expect(TLA_DIRECTORY.endsWith('tla')).toBe(true)
+		expect(TLA_CASES.map((entry) => entry.name)).toStrictEqual([
+			'lspClientLifecycle',
+			'lspStdioTransport',
+		])
+		for (const entry of TLA_CASES) {
+			expect(entry.controls.map((control) => control.target)).toStrictEqual([...entry.invariants])
+		}
 	})
 })

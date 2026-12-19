@@ -60,7 +60,7 @@ import {
 	TextDocumentSyncKind,
 } from 'vscode-languageserver-protocol'
 
-import type { MatrixCase, MatrixValue, StateScenario } from '@orkestrel/test'
+import type { MatrixCase, MatrixValue, StateScenario, TLACase } from '@orkestrel/test'
 import type { JSONRPCMessage } from '@orkestrel/jsonrpc'
 import type { LSPClientEventMap, LSPDecodeState, LSPExit } from '@src/core'
 import type { LSPStdioTransportOptions } from '@src/server'
@@ -2155,5 +2155,83 @@ export const LSP_CLIENT_SCENARIOS: ReadonlyArray<
 		arrange: arrangeScenarioState,
 		act: actScenarioEvent,
 		assert: assertScenarioState,
+	},
+])
+
+/** Holds the package root directory path anchored from `tests/setupServer.ts`. */
+export const PACKAGE_ROOT: string = fileURLToPath(WORKSPACE_ROOT)
+
+/** Holds the TLA-ts fixtures directory path under `tests/fixtures/tla`. */
+export const TLA_DIRECTORY: string = fileURLToPath(new URL('tests/fixtures/tla', WORKSPACE_ROOT))
+
+/** Declares the bounded TLA-ts concurrency models verified by `tests/tree.test.ts`. */
+export const TLA_CASES: readonly TLACase[] = Object.freeze([
+	{
+		name: 'lspClientLifecycle',
+		subjects: ['src/core/LSPClient.ts'],
+		deadlock: false,
+		invariants: [
+			'noLeakedTransportAfterDestroy',
+			'noStaleCloseCorruptsNewSession',
+			'noInitializeAfterSuperseded',
+			'noPendingAfterDestroy',
+		],
+		states: 160,
+		controls: [
+			{
+				target: 'noLeakedTransportAfterDestroy',
+				from: "\t\tstate.inflightFirst = false\n\t\tstate.transportOpen = true\n\t\tif (state.phase === 'destroyed') {\n\t\t\tstate.transportOpen = false\n\t\t\treturn\n\t\t}",
+				to: "\t\tstate.inflightFirst = false\n\t\tstate.transportOpen = true\n\t\tif (state.phase === 'destroyed') {\n\t\t\treturn\n\t\t}",
+			},
+			{
+				target: 'noStaleCloseCorruptsNewSession',
+				from: "\tif (state.closingGen !== state.sessionGen) {\n\t\tstate.closingGen = 'none'\n\t\treturn\n\t}\n\tstate.lastClose",
+				to: '\tstate.lastClose',
+			},
+			{
+				target: 'noInitializeAfterSuperseded',
+				from: "\t\tif (state.phase !== 'starting' || state.gen !== 'first') return",
+				to: "\t\tif (state.phase !== 'starting') return",
+			},
+			{
+				target: 'noPendingAfterDestroy',
+				from: "\tstate.phase = 'destroyed'\n\tstate.transportOpen = false\n\tstate.pending = false",
+				to: "\tstate.phase = 'destroyed'\n\tstate.transportOpen = false",
+			},
+		],
+	},
+	{
+		name: 'lspStdioTransport',
+		subjects: ['src/server/transports/LSPStdioTransport.ts'],
+		deadlock: false,
+		invariants: [
+			'singleExitPerGeneration',
+			'noStartWhileOwnedOrClosing',
+			'noExitRetireDuringClose',
+			'noStaleEventAfterRetire',
+		],
+		states: 64,
+		controls: [
+			{
+				target: 'singleExitPerGeneration',
+				from: "\tif (state.gen === 'first') {\n\t\tstate.exitFirst = state.exitFirst === 0 ? 1 : 2\n\t\tstate.gen = 'second'\n\t\treturn\n\t}",
+				to: "\tif (state.gen === 'first') {\n\t\tstate.exitFirst = state.exitFirst === 0 ? 1 : 2\n\t\treturn\n\t}",
+			},
+			{
+				target: 'noStartWhileOwnedOrClosing',
+				from: '\tif (state.owned || state.closing) return\n\tstate.lastStart',
+				to: '\tstate.lastStart',
+			},
+			{
+				target: 'noExitRetireDuringClose',
+				from: '\tif (!state.owned || state.closing) return\n\tif (target !== state.gen) return',
+				to: '\tif (!state.owned) return\n\tif (target !== state.gen) return',
+			},
+			{
+				target: 'noStaleEventAfterRetire',
+				from: '\tif (!state.owned || target !== state.gen) return\n\tstate.lastEvent',
+				to: '\tif (target !== state.gen) return\n\tstate.lastEvent',
+			},
+		],
 	},
 ])
