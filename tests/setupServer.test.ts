@@ -7,7 +7,6 @@ import { resolve } from 'node:path'
 import { parseSync } from 'vite'
 import { describe, expect, it } from 'vitest'
 import {
-	cloneMatrixCaseWithObserved,
 	collectLSPClientTransitionCases,
 	collectPeerMessages,
 	CONFORMANCE_MODEL,
@@ -272,16 +271,9 @@ describe('matrix verification helpers', () => {
 		})
 	})
 
-	it('collects all 40 LSPClient transition cases and clones an observed override', async () => {
+	it('collects all 40 LSPClient transition cases', async () => {
 		const cases = await collectLSPClientTransitionCases()
-		const [sample] = cases
 		expect(cases).toHaveLength(40)
-		expect(sample).toBeDefined()
-
-		const mutated =
-			sample !== undefined ? cloneMatrixCaseWithObserved(sample, 'emits', 'exit') : undefined
-		expect(mutated?.observed.emits).toBe('exit')
-		expect(sample?.observed.emits).toBe('none')
 	})
 
 	it('creates a scenario context for StateScenario execution', async () => {

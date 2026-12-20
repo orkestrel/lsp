@@ -60,7 +60,7 @@ import {
 	TextDocumentSyncKind,
 } from 'vscode-languageserver-protocol'
 
-import type { MatrixCase, MatrixValue, StateScenario, TLACase } from '@orkestrel/test'
+import type { MatrixCase, StateScenario, TLACase } from '@orkestrel/test'
 import type { JSONRPCMessage } from '@orkestrel/jsonrpc'
 import type { LSPClientEventMap, LSPDecodeState, LSPExit } from '@src/core'
 import type { LSPStdioTransportOptions } from '@src/server'
@@ -1820,18 +1820,6 @@ export async function collectLSPClientTransitionCases(): Promise<readonly Matrix
 		}
 	}
 	return results
-}
-
-/** Clones a `MatrixCase` with one observed outcome value overwritten for negative-control testing. */
-export function cloneMatrixCaseWithObserved(
-	entry: MatrixCase,
-	key: string,
-	value: MatrixValue,
-): MatrixCase {
-	return {
-		...entry,
-		observed: { ...entry.observed, [key]: value },
-	}
 }
 
 /** Owns the live `LSPClient` fixture driven by sequential `StateScenario` transitions. */

@@ -7,6 +7,7 @@ import {
 	dropMatrixRow,
 	executeScenarios,
 	filterMatrixDistinct,
+	replaceMatrixObserved,
 	replaceMatrixOutcome,
 	replaceMatrixWhy,
 	requireValue,
@@ -21,7 +22,6 @@ import {
 } from '@orkestrel/test'
 import { destroyScratch, createScratch, isRunning, readMatrix } from '@orkestrel/test/server'
 import {
-	cloneMatrixCaseWithObserved,
 	collectLSPClientTransitionCases,
 	createLSPClientScenarioContext,
 	LSP_CLIENT_MATRIX_EVENTS,
@@ -253,7 +253,7 @@ describe('LSP matrix planted-fault negative controls', () => {
 		expect(target).toBeDefined()
 
 		const diverged =
-			target !== undefined ? cloneMatrixCaseWithObserved(target, 'emits', 'exit') : undefined
+			target !== undefined ? replaceMatrixObserved(target, 'emits', 'exit') : undefined
 		const findings = diverged !== undefined ? scanMatrixCases(LSP_MATRIX, [diverged], 'today') : []
 
 		expect(
