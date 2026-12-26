@@ -78,7 +78,7 @@ import {
 } from 'vscode-languageserver-protocol'
 
 import type { MatrixCase, StateScenario, TLACase } from '@orkestrel/test'
-import type { JSONRPCMessage } from '@orkestrel/jsonrpc'
+import type { JSONRPCMessage, JSONRPCResponse } from '@orkestrel/jsonrpc'
 import type {
 	LSPClientEventMap,
 	LSPDecodeState,
@@ -89,7 +89,7 @@ import type {
 import type { LSPStdioTransportOptions } from '@src/server'
 import { encodeLSPMessage, isLSPError, LSPClient, parseLSPMessages, readLSPTokens } from '@src/core'
 import { isRunning } from '@orkestrel/test/server'
-import { createRecorders, waitForCondition, waitForDelay } from '@orkestrel/test'
+import { createRecorders, requireValue, waitForCondition, waitForDelay } from '@orkestrel/test'
 import {
 	answerFixtureOpen,
 	LSP_TOKEN_LEGEND,
@@ -2977,6 +2977,96 @@ export async function runLSPTokenCase(subject: LSPTokenSubject): Promise<MatrixC
 /** Runs every combination of the request matrix axes on its own real `LSPClient`. */
 export function collectLSPTokenCases(): Promise<readonly MatrixCase[]> {
 	return Promise.all(LSP_TOKEN_SUBJECTS.map(runLSPTokenCase))
+}
+
+/** Lists what ends a request before its reply arrives, a request the client never sent included. */
+export const LSP_REPLY_REQUESTS = Object.freeze([
+	'live',
+	'aborted',
+	'released',
+	'expired',
+	'drained',
+	'unknown',
+] as const)
+
+/** Lists whether the reply under test is the first for its id or a repeated one. */
+export const LSP_REPLY_TURNS = Object.freeze(['first', 'repeated'] as const)
+
+/** Lists what a reply carries. */
+export const LSP_REPLY_FORMS = Object.freeze(['result', 'error'] as const)
+
+/** Names one combination of the late reply matrix axes. */
+export interface LSPReplySubject {
+	readonly request: (typeof LSP_REPLY_REQUESTS)[number]
+	readonly turn: (typeof LSP_REPLY_TURNS)[number]
+	readonly reply: (typeof LSP_REPLY_FORMS)[number]
+}
+
+/** Lists every combination of the late reply matrix axes. */
+export const LSP_REPLY_SUBJECTS: readonly LSPReplySubject[] = LSP_REPLY_REQUESTS.flatMap(
+	(request) =>
+		LSP_REPLY_TURNS.flatMap((turn) => LSP_REPLY_FORMS.map((reply) => ({ request, turn, reply }))),
+)
+
+/** Drives one real `LSPClient` request to its end, replies to it, and records what the last reply reports. */
+export async function runLSPReplyCase(subject: LSPReplySubject): Promise<MatrixCase> {
+	const { request, turn, reply } = subject
+	const transport = new LSPFixtureTransport({
+		capabilities: {
+			textDocumentSync: 1,
+			semanticTokensProvider: { legend: LSP_TOKEN_LEGEND, full: true },
+		},
+		initialize: request !== 'expired',
+		shutdown: request !== 'drained',
+		handler: answerFixtureOpen,
+	})
+	const teardown = new AbortController()
+	const client = new LSPClient({
+		transport,
+		workspace: 'file:///workspace',
+		timeout: 50,
+		signal: teardown.signal,
+	})
+	const report = new LSPObservation('none')
+	client.emitter.on('error', (error) => {
+		report.value = isLSPError(error) ? error.code : 'unexpected'
+	})
+	const started = await client.start().then(
+		() => true,
+		() => false,
+	)
+	const uri = 'file:///workspace/open.ts'
+	const controller = new AbortController()
+	const answer = new LSPObservation<Promise<string> | undefined>(undefined)
+	if (started) {
+		await client.open(
+			{ uri, languageId: 'typescript', version: 1, text: '' },
+			{ signal: controller.signal },
+		)
+		answer.value = readLSPTokenAnswer(client.tokens(uri, { signal: controller.signal }))
+	}
+	if (request === 'aborted') controller.abort('stop')
+	if (request === 'released') await client.close(uri)
+	if (request === 'drained') teardown.abort('stop')
+
+	const sent = transport.request(started ? LSP_METHODS.tokens : LSP_METHODS.initialize)
+	const id = request === 'unknown' ? 9_999 : requireValue(sent).id
+	const message: JSONRPCResponse =
+		reply === 'result'
+			? { jsonrpc: '2.0', id, result: null }
+			: { jsonrpc: '2.0', id, error: { code: LSP_REQUEST_CANCELLED, message: 'Cancelled' } }
+	if (turn === 'repeated') transport.receive(message)
+	report.value = 'none'
+	transport.receive(message)
+	const observed = { report: report.value }
+	await client.destroy()
+	await answer.value
+	return { label: Object.values(subject).join('/'), subject: { ...subject }, observed }
+}
+
+/** Runs every combination of the late reply matrix axes on its own real `LSPClient`. */
+export function collectLSPReplyCases(): Promise<readonly MatrixCase[]> {
+	return Promise.all(LSP_REPLY_SUBJECTS.map(runLSPReplyCase))
 }
 
 /** Maps domain concepts in the token tables' `why` prose to the columns that must ground them. */

@@ -31,6 +31,7 @@ import {
 import { destroyScratch, createScratch, isRunning, readMatrix } from '@orkestrel/test/server'
 import {
 	collectLSPClientTransitionCases,
+	collectLSPReplyCases,
 	collectLSPTokenCases,
 	createLSPClientScenarioContext,
 	createTypeScriptOptions,
@@ -38,6 +39,10 @@ import {
 	LSP_CLIENT_MATRIX_STATES,
 	LSP_CLIENT_SCENARIOS,
 	LSP_CLIENT_SPOKEN_RULES,
+	LSP_REPLY_FORMS,
+	LSP_REPLY_REQUESTS,
+	LSP_REPLY_SUBJECTS,
+	LSP_REPLY_TURNS,
 	LSP_TOKEN_DOCUMENTS,
 	LSP_TOKEN_INPUTS,
 	LSP_TOKEN_PHASES,
@@ -174,6 +179,7 @@ const LSP_MATRIX = readMatrix(MATRIX_DIRECTORY, 'lsp')
 const LIFECYCLE_MATRIX = filterMatrixRows(LSP_MATRIX, (row) => row.section === 'Client lifecycle')
 const DECODER_MATRIX = filterMatrixRows(LSP_MATRIX, (row) => row.section === 'Token decoding')
 const REQUEST_MATRIX = filterMatrixRows(LSP_MATRIX, (row) => row.section === 'Token request')
+const REPLY_MATRIX = filterMatrixRows(LSP_MATRIX, (row) => row.section === 'Late reply')
 
 describe('LSP client decision matrix', () => {
 	it('passes structural and static conflict scans across ruled and today views', () => {
@@ -183,6 +189,7 @@ describe('LSP client decision matrix', () => {
 			...LIFECYCLE_MATRIX.rows,
 			...DECODER_MATRIX.rows,
 			...REQUEST_MATRIX.rows,
+			...REPLY_MATRIX.rows,
 		])
 		expect(LSP_MATRIX.findings).toEqual([])
 		expect(scanMatrix(LSP_MATRIX)).toEqual([])
@@ -413,6 +420,30 @@ describe('LSP token decoding matrix', () => {
 		expect(scanMatrixCases(changed, cases, 'today').map((finding) => finding.id)).toEqual([
 			'lsp-58',
 		])
+	})
+})
+
+describe('LSP late reply matrix', () => {
+	it('matches a real client at every combination and catches each planted fault', async () => {
+		const cases = await collectLSPReplyCases()
+		const subjects = cases.map((entry) => entry.subject)
+
+		expect(LSP_REPLY_SUBJECTS).toHaveLength(
+			LSP_REPLY_REQUESTS.length * LSP_REPLY_TURNS.length * LSP_REPLY_FORMS.length,
+		)
+		expect(scanMatrixUnlisted(REPLY_MATRIX, 'request', LSP_REPLY_REQUESTS)).toEqual([])
+		expect(scanMatrixCases(REPLY_MATRIX, cases, 'today')).toEqual([])
+		expect(scanMatrixSilent(REPLY_MATRIX, subjects, 'report', 'today')).toEqual([])
+		expect(scanMatrixIdle(REPLY_MATRIX, subjects, 'today')).toEqual([])
+		for (const row of REPLY_MATRIX.rows) {
+			const dropped = scanMatrixCases(dropMatrixRow(REPLY_MATRIX, row.id), cases, 'today')
+			expect(dropped.length).toBeGreaterThan(0)
+			expect(dropped.every((finding) => finding.detail.includes('no row matches'))).toBe(true)
+			const changed = replaceMatrixOutcome(REPLY_MATRIX, row.id, 'report', 'planted')
+			const findings = scanMatrixCases(changed, cases, 'today')
+			expect(findings.length).toBeGreaterThan(0)
+			expect(findings.every((finding) => finding.id === row.id)).toBe(true)
+		}
 	})
 })
 

@@ -55,6 +55,7 @@ import {
 	readProtocolSpecifier,
 	readStructure,
 	runLSPClientTransitionCase,
+	runLSPReplyCase,
 	runLSPTokenCase,
 	scanStructureClosure,
 	throwTransportListenerFault,
@@ -384,6 +385,15 @@ describe('matrix verification helpers', () => {
 		await expect(readLSPTokenAnswer(Promise.reject(new Error('planted')))).rejects.toThrow(
 			'planted',
 		)
+	})
+
+	it('records what the last reply to one request reports', async () => {
+		const subject = { request: 'aborted', turn: 'repeated', reply: 'error' } as const
+		await expect(runLSPReplyCase(subject)).resolves.toEqual({
+			label: 'aborted/repeated/error',
+			subject,
+			observed: { report: 'protocol' },
+		})
 	})
 
 	it('creates a scenario context for StateScenario execution', async () => {

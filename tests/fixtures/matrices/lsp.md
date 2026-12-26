@@ -1,6 +1,6 @@
 # LSP Client Lifecycle
 
-How does `LSPClient` transition across lifecycle phases, document operations, transport exits, and teardown, what does it answer a semantic token request, and how does the decoder read each class of token data?
+How does `LSPClient` transition across lifecycle phases, document operations, transport exits, and teardown, what does it answer a semantic token request, what does it report for a late reply, and how does the decoder read each class of token data?
 
 ## Reading
 
@@ -32,6 +32,10 @@ How does `LSPClient` transition across lifecycle phases, document operations, tr
 | result       | condition | what settles the request after it is written                   |
 | answer       | outcome   | what the `tokens` promise resolved with, or its error code     |
 | wire         | outcome   | whether the request was written, and whether a cancel followed |
+| request      | condition | what ended the request before its reply arrives                |
+| turn         | condition | whether the reply is the first or a repeated one               |
+| reply        | condition | whether the reply carries a result or an error                 |
+| report       | outcome   | the code of the `error` event the last reply raises, or `none` |
 
 ## Client lifecycle
 
@@ -119,3 +123,13 @@ How does `LSPClient` transition across lifecycle phases, document operations, tr
 | lsp-70 | ready     | open     | full \| delta                  | live        | unwritten       | closed   | request | Rejects when the transport refuses the write.                                   | holds |       |
 | lsp-71 | ready     | open     | full \| delta                  | live        | release         | closed   | cancel  | Rejects and cancels when the document closes first.                             | holds |       |
 | lsp-72 | ready     | open     | full \| delta                  | live        | destroy \| exit | closed   | request | Rejects when teardown or the peer exit drains the generation.                   | holds |       |
+
+## Late reply
+
+| id     | request                                   | turn     | reply | report   | why                                                                       | state | today |
+| ------ | ----------------------------------------- | -------- | ----- | -------- | ------------------------------------------------------------------------- | ----- | ----- |
+| lsp-73 | live                                      | first    |       | "none"   | Settles the pending request without an event.                             | holds |       |
+| lsp-74 | live                                      | repeated |       | protocol | Reports a second reply to an answered request.                            | holds |       |
+| lsp-75 | aborted \| released \| expired \| drained | first    |       | "none"   | Accepts the reply a server still owes to a request the client gave up on. | holds |       |
+| lsp-76 | aborted \| released \| expired \| drained | repeated |       | protocol | Reports a second reply, because a server owes one reply to each request.  | holds |       |
+| lsp-77 | unknown                                   |          |       | protocol | Reports a reply to an id the client never sent.                           | holds |       |

@@ -94,6 +94,8 @@ export class LSPClient implements LSPClientInterface {
 		JSONRPCId,
 		LSPPending<unknown> & { readonly method: string; readonly uri?: LSPDocumentURI }
 	>()
+	// A server still answers a request the client gave up on, so each id admits that one late reply.
+	readonly #abandoned = new Set<JSONRPCId>()
 	readonly #publications = new Map<LSPDocumentURI, LSPPending<readonly LSPDiagnostic[]>>()
 	#session: LSPSessionInterface | undefined
 	#nextId = 0
@@ -191,7 +193,7 @@ export class LSPClient implements LSPClientInterface {
 		})
 		this.#settlePublication(uri, closed, true)
 		for (const [id, pending] of [...this.#pending]) {
-			if (pending.uri === uri && this.#settle(id, closed, true)) this.#cancelRequest(id)
+			if (pending.uri === uri && this.#abandon(id, closed)) this.#cancelRequest(id)
 		}
 	}
 
@@ -512,6 +514,7 @@ export class LSPClient implements LSPClientInterface {
 			)
 			return
 		}
+		if (this.#abandoned.delete(id)) return
 		const pending = this.#pending.get(id)
 		if (pending === undefined) {
 			this.#emitter.emit(
@@ -590,7 +593,7 @@ export class LSPClient implements LSPClientInterface {
 			code: 'timeout',
 			context: { value: id },
 		})
-		this.#settle(id, timeout, true)
+		this.#abandon(id, timeout)
 	}
 
 	#abortRequest(id: JSONRPCId, method: string, signal: AbortSignal): void {
@@ -599,7 +602,7 @@ export class LSPClient implements LSPClientInterface {
 			context: { value: id },
 			cause: signal.reason,
 		})
-		if (!this.#settle(id, aborted, true)) return
+		if (!this.#abandon(id, aborted)) return
 		if (this.#lifecycle.phase !== 'ready') return
 		this.#cancelRequest(id)
 	}
@@ -651,8 +654,14 @@ export class LSPClient implements LSPClientInterface {
 		return true
 	}
 
+	#abandon(id: JSONRPCId, error: LSPError): boolean {
+		if (!this.#settle(id, error, true)) return false
+		this.#abandoned.add(id)
+		return true
+	}
+
 	#drain(error: LSPError): void {
-		for (const id of [...this.#pending.keys()]) this.#settle(id, error, true)
+		for (const id of [...this.#pending.keys()]) this.#abandon(id, error)
 		for (const uri of [...this.#publications.keys()]) this.#settlePublication(uri, error, true)
 	}
 
@@ -665,6 +674,7 @@ export class LSPClient implements LSPClientInterface {
 		this.#drain(
 			new LSPError('The LSP transport exited', { code: 'closed', context: { value: exit } }),
 		)
+		this.#abandoned.clear()
 		this.#emitter.emit('exit', exit)
 	}
 

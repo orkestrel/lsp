@@ -44,6 +44,10 @@ A resolved `close()` ends everything the client still awaits for that URI. A dia
 token request pending at that moment rejects with an `LSPError` coded `closed`, and the client
 cancels the request behind it.
 
+A server still answers a request the client gave up on. The client accepts that one late reply without
+an event, and it emits `error` with an `LSPError` coded `protocol` for a repeated reply and for a reply
+to an id it never sent.
+
 The `workspace` option is an opaque URI. The client forwards it as `rootUri` and never parses it, so
 the caller owns its spelling. Derive it from a filesystem path rather than writing the URI by hand:
 on a Node host `pathToFileURL` produces the `file:` URI that host's paths actually yield, including
