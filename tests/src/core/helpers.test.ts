@@ -7,12 +7,14 @@ import {
 	LSP_CONTENT_LIMIT,
 	readLSPBody,
 	readLSPHeader,
+	readLSPTokens,
 	scanLSPBoundary,
 	waitForDeadline,
 } from '@src/core'
 import { JSONRPC_INVALID_REQUEST, JSONRPC_PARSE_ERROR } from '@orkestrel/jsonrpc'
 import { attempt } from '@orkestrel/contract'
 import { describe, expect, it } from 'vitest'
+import { LSP_TOKEN_LEGEND } from '../../setup.js'
 
 describe('buildLSPSegment', () => {
 	it('preserves the state identity for an empty chunk', () => {
@@ -431,6 +433,79 @@ describe('readLSPBody', () => {
 		if (!isLSPError(thrown)) throw new Error('Expected a branded LSP error')
 		expect(thrown.context?.messages).toEqual([decoded])
 		expect(Object.isFrozen(thrown.context?.messages)).toBe(true)
+	})
+})
+
+describe('readLSPTokens', () => {
+	it('steps the character along a line and resets it at a line step', () => {
+		const tokens = readLSPTokens(
+			[1, 4, 5, 0, 0, 0, 6, 3, 1, 3, 2, 1, 2, 2, 2, 0, 0, 1, 1, 0],
+			LSP_TOKEN_LEGEND,
+		)
+
+		expect(tokens).toStrictEqual([
+			{
+				range: { start: { line: 1, character: 4 }, end: { line: 1, character: 9 } },
+				type: 'keyword',
+				modifiers: [],
+			},
+			{
+				range: { start: { line: 1, character: 10 }, end: { line: 1, character: 13 } },
+				type: 'variable',
+				modifiers: ['declaration', 'readonly'],
+			},
+			{
+				range: { start: { line: 3, character: 1 }, end: { line: 3, character: 3 } },
+				type: 'selfKeyword',
+				modifiers: ['readonly'],
+			},
+			{
+				range: { start: { line: 3, character: 1 }, end: { line: 3, character: 2 } },
+				type: 'variable',
+				modifiers: [],
+			},
+		])
+		expect(Object.isFrozen(tokens)).toBe(true)
+	})
+
+	it('returns an empty list for empty data under an empty legend', () => {
+		expect(readLSPTokens([], { tokenTypes: [], tokenModifiers: [] })).toStrictEqual([])
+	})
+
+	it('reads bit 31 as the last of thirty-two modifiers', () => {
+		const tokenModifiers = Array.from({ length: 32 }, (_, bit) => `modifier${bit}`)
+		const legend = { tokenTypes: ['keyword'], tokenModifiers }
+
+		expect(readLSPTokens([0, 0, 1, 0, 2 ** 31], legend)[0]?.modifiers).toStrictEqual(['modifier31'])
+		expect(readLSPTokens([0, 0, 1, 0, 2 ** 32 - 1], legend)[0]?.modifiers).toStrictEqual(
+			tokenModifiers,
+		)
+	})
+
+	it('names the refused value in a protocol error', () => {
+		const outcome = attempt(() => {
+			readLSPTokens([0, 0, 5, 0, 0, 0, 6, 5, 3, 0], LSP_TOKEN_LEGEND)
+		})
+		const thrown = outcome.success ? undefined : outcome.error
+		if (!isLSPError(thrown)) throw new Error('Expected a branded LSP error')
+		expect(thrown.code).toBe('protocol')
+		expect(thrown.message).toBe('The LSP token type is outside the legend')
+		expect(thrown.context?.value).toBe(3)
+	})
+
+	it('refuses a position whose steps sum past the safe integer range', () => {
+		const step = Number.MAX_SAFE_INTEGER
+		for (const data of [
+			[step, 0, 1, 0, 0, 1, 0, 1, 0, 0],
+			[0, step, 1, 0, 0],
+		]) {
+			const outcome = attempt(() => {
+				readLSPTokens(data, LSP_TOKEN_LEGEND)
+			})
+			const thrown = outcome.success ? undefined : outcome.error
+			if (!isLSPError(thrown)) throw new Error('Expected a branded LSP error')
+			expect(thrown.message).toBe('The LSP token position exceeds the safe integer range')
+		}
 	})
 })
 

@@ -1,9 +1,15 @@
 import type { JSONRPCMessage } from '@orkestrel/jsonrpc'
-import type { LSPDecodeState } from './types.js'
+import type { LSPDecodeState, LSPSemanticTokensLegend, LSPToken } from './types.js'
 import { LSP_CONTENT_LIMIT } from './constants.js'
 import { LSPError } from './errors.js'
 import { isJSONRPCMessage, JSONRPC_INVALID_REQUEST, JSONRPC_PARSE_ERROR } from '@orkestrel/jsonrpc'
-import { attempt, isNumber, parseJSON } from '@orkestrel/contract'
+import {
+	attempt,
+	isNonNegativeInteger,
+	isNumber,
+	isSafeInteger,
+	parseJSON,
+} from '@orkestrel/contract'
 
 /**
  * Encodes a JSON-RPC message as one byte-accurate LSP base-protocol frame.
@@ -272,6 +278,92 @@ export function readLSPBody(
 		code: 'protocol',
 		context: { code: JSONRPC_INVALID_REQUEST, messages: Object.freeze([...messages]) },
 	})
+}
+
+/**
+ * Reads relative semantic token data as tokens at absolute positions.
+ *
+ * @param data - The encoded integers, five for each token: the line step, the character step, the
+ * length, the type index, and the modifier bits.
+ * @param legend - The legend whose lists the type indexes and the modifier bits address.
+ * @returns The tokens in data order; empty when `data` is empty.
+ * @throws {@link LSPError} Thrown with code `protocol` when the integers do not form whole tokens,
+ * when one is negative or fractional, when a position leaves the safe integer range, and when a type
+ * index or a modifier bit falls outside the legend.
+ *
+ * @remarks
+ * A token on the same line steps its character from the token before it, and a line step resets the
+ * character. Tokens can overlap, and a zero-length token reads as an empty range. Every range ends on
+ * the line it starts on, so a token spanning lines is outside this decoder.
+ *
+ * @example
+ * ```ts
+ * const legend = { tokenTypes: ['keyword', 'variable'], tokenModifiers: ['declaration', 'readonly'] }
+ * const [keyword, variable] = readLSPTokens([0, 0, 5, 0, 0, 0, 6, 5, 1, 3], legend)
+ * keyword?.type // 'keyword'
+ * variable?.range.start.character // 6
+ * variable?.modifiers // ['declaration', 'readonly']
+ * ```
+ */
+export function readLSPTokens(
+	data: readonly number[],
+	legend: LSPSemanticTokensLegend,
+): readonly LSPToken[] {
+	if (data.length % 5 !== 0)
+		throw new LSPError('The LSP token data does not divide into five-integer tokens', {
+			code: 'protocol',
+			context: { value: data.length },
+		})
+	const tokens: LSPToken[] = []
+	let line = 0
+	let character = 0
+	for (let index = 0; index < data.length; index += 5) {
+		const step = data[index]
+		const offset = data[index + 1]
+		const length = data[index + 2]
+		const place = data[index + 3]
+		const bits = data[index + 4]
+		if (
+			!isNonNegativeInteger(step) ||
+			!isNonNegativeInteger(offset) ||
+			!isNonNegativeInteger(length) ||
+			!isNonNegativeInteger(place) ||
+			!isNonNegativeInteger(bits)
+		)
+			throw new LSPError('The LSP token data must contain non-negative integers', {
+				code: 'protocol',
+				context: { value: data.slice(index, index + 5) },
+			})
+		line += step
+		character = step === 0 ? character + offset : offset
+		const end = character + length
+		if (!isSafeInteger(line) || !isSafeInteger(end))
+			throw new LSPError('The LSP token position exceeds the safe integer range', {
+				code: 'protocol',
+				context: { value: data.slice(index, index + 5) },
+			})
+		const type = legend.tokenTypes[place]
+		if (type === undefined)
+			throw new LSPError('The LSP token type is outside the legend', {
+				code: 'protocol',
+				context: { value: place },
+			})
+		// Bitwise operators read bit 31 as a sign, so the binary digits stand in for them.
+		const digits = bits === 0 ? '' : bits.toString(2)
+		if (digits.length > legend.tokenModifiers.length)
+			throw new LSPError('The LSP token modifiers are outside the legend', {
+				code: 'protocol',
+				context: { value: bits },
+			})
+		tokens.push({
+			range: { start: { line, character }, end: { line, character: end } },
+			type,
+			modifiers: legend.tokenModifiers
+				.slice(0, digits.length)
+				.filter((_, bit) => digits.at(-1 - bit) === '1'),
+		})
+	}
+	return Object.freeze(tokens)
 }
 
 /**

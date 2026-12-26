@@ -3,6 +3,8 @@ import {
 	isLSPDiagnostic,
 	isLSPDiagnosticOptions,
 	isLSPDiagnosticRelated,
+	isLSPDiagnosticSeverity,
+	isLSPDiagnosticTag,
 	isLSPDocumentDiagnosticReport,
 	isLSPError,
 	isLSPIdentity,
@@ -11,13 +13,21 @@ import {
 	isLSPPosition,
 	isLSPPublishDiagnosticsParams,
 	isLSPRange,
+	isLSPSemanticTokens,
+	isLSPSemanticTokensLegend,
+	isLSPSemanticTokensOptions,
 	isLSPServerCapabilities,
+	isLSPTextDocumentSyncKind,
 	isLSPTextDocumentSyncOptions,
+	isLSPTokenModifier,
+	isLSPTokenType,
+	LSP_TOKEN_MODIFIERS,
+	LSP_TOKEN_TYPES,
 	LSPError,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
 
-import { LookalikeError, WireRange } from '../../setup.js'
+import { LookalikeError, LSP_TOKEN_LEGEND, WireRange } from '../../setup.js'
 
 describe('LSP wire guards', () => {
 	it('accepts the diagnostic and initialization structures this client reads', () => {
@@ -181,5 +191,78 @@ describe('LSP wire element and literal boundaries', () => {
 		expect(isLSPRange({ ...new WireRange() })).toBe(true)
 		expect(isLSPDiagnostic({ ...diagnostic, severity: 1, extra: { fixable: true } })).toBe(true)
 		expect(isLSPDiagnostic({ ...diagnostic, tags: [1], extra: 'unknown member' })).toBe(true)
+	})
+})
+
+describe('LSP semantic token guards', () => {
+	it('accepts every vocabulary member and refuses a name outside it', () => {
+		expect(LSP_TOKEN_TYPES.every(isLSPTokenType)).toBe(true)
+		expect(LSP_TOKEN_MODIFIERS.every(isLSPTokenModifier)).toBe(true)
+		for (const value of ['selfKeyword', 'Keyword', '', 0, null, undefined, ['keyword']]) {
+			expect(isLSPTokenType(value)).toBe(false)
+			expect(isLSPTokenModifier(value)).toBe(false)
+		}
+		expect(isLSPTokenType('readonly')).toBe(false)
+		expect(isLSPTokenModifier('keyword')).toBe(false)
+	})
+
+	it('accepts a legend of server names and refuses a partial or mistyped one', () => {
+		expect(isLSPSemanticTokensLegend(LSP_TOKEN_LEGEND)).toBe(true)
+		expect(isLSPSemanticTokensLegend({ tokenTypes: [], tokenModifiers: [] })).toBe(true)
+		expect(isLSPSemanticTokensLegend({ tokenTypes: ['keyword'] })).toBe(false)
+		expect(isLSPSemanticTokensLegend({ tokenModifiers: ['readonly'] })).toBe(false)
+		expect(isLSPSemanticTokensLegend({ tokenTypes: [1], tokenModifiers: [] })).toBe(false)
+		expect(isLSPSemanticTokensLegend({ tokenTypes: new Array(1), tokenModifiers: [] })).toBe(false)
+	})
+
+	it('accepts each provider form the protocol declares and refuses the rest', () => {
+		const legend = LSP_TOKEN_LEGEND
+		for (const full of [undefined, true, false, {}, { delta: true }, { delta: undefined }])
+			expect(isLSPSemanticTokensOptions({ legend, full })).toBe(true)
+		for (const range of [undefined, true, false, {}])
+			expect(isLSPSemanticTokensOptions({ legend, range })).toBe(true)
+		for (const full of [null, 1, 'full', [], { delta: 'yes' }])
+			expect(isLSPSemanticTokensOptions({ legend, full })).toBe(false)
+		for (const range of [null, 1, 'range', []])
+			expect(isLSPSemanticTokensOptions({ legend, range })).toBe(false)
+		expect(isLSPSemanticTokensOptions({ full: true })).toBe(false)
+	})
+
+	it('refuses server capabilities carrying an invalid token provider', () => {
+		const legend = LSP_TOKEN_LEGEND
+		expect(isLSPServerCapabilities({ semanticTokensProvider: { legend, full: true } })).toBe(true)
+		expect(isLSPServerCapabilities({ semanticTokensProvider: undefined })).toBe(true)
+		expect(isLSPServerCapabilities({ semanticTokensProvider: true })).toBe(false)
+		expect(isLSPServerCapabilities({ semanticTokensProvider: { full: true } })).toBe(false)
+	})
+
+	it('accepts an encoded result of non-negative integers alone', () => {
+		expect(isLSPSemanticTokens({ data: [] })).toBe(true)
+		expect(isLSPSemanticTokens({ resultId: 'result-a', data: [0, 0, 5, 0, 0] })).toBe(true)
+		expect(isLSPSemanticTokens({ resultId: 1, data: [] })).toBe(false)
+		expect(isLSPSemanticTokens({ resultId: 'result-a' })).toBe(false)
+		for (const data of [[-1], [0.5], [NaN], ['0'], new Array(5), new Uint32Array(5), null])
+			expect(isLSPSemanticTokens({ data })).toBe(false)
+	})
+
+	it('returns false for hostile values without throwing', () => {
+		const revocable = Proxy.revocable({}, {})
+		revocable.revoke()
+		const guards = [
+			isLSPDiagnosticSeverity,
+			isLSPDiagnosticTag,
+			isLSPTextDocumentSyncKind,
+			isLSPTokenType,
+			isLSPTokenModifier,
+			isLSPSemanticTokensLegend,
+			isLSPSemanticTokensOptions,
+			isLSPSemanticTokens,
+		]
+		for (const value of [null, false, 'tokens', [], revocable.proxy, { data: revocable.proxy }]) {
+			for (const guard of guards) {
+				expect(() => guard(value)).not.toThrow()
+				expect(guard(value)).toBe(false)
+			}
+		}
 	})
 })

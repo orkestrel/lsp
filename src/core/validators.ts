@@ -13,15 +13,21 @@ import type {
 	LSPPosition,
 	LSPPublishDiagnosticsParams,
 	LSPRange,
+	LSPSemanticTokens,
+	LSPSemanticTokensLegend,
+	LSPSemanticTokensOptions,
 	LSPServerCapabilities,
 	LSPTextDocumentSyncKind,
 	LSPTextDocumentSyncOptions,
+	LSPTokenModifier,
+	LSPTokenType,
 } from './types.js'
 import {
 	arrayOf,
 	holds,
 	isBoolean,
 	isInteger,
+	isNonNegativeInteger,
 	isNumber,
 	isRecord,
 	isString,
@@ -29,7 +35,13 @@ import {
 	optionalOf,
 	unionOf,
 } from '@orkestrel/contract'
-import { LSP_DIAGNOSTIC_SEVERITIES, LSP_DIAGNOSTIC_TAGS, LSP_SYNC_KINDS } from './constants.js'
+import {
+	LSP_DIAGNOSTIC_SEVERITIES,
+	LSP_DIAGNOSTIC_TAGS,
+	LSP_SYNC_KINDS,
+	LSP_TOKEN_MODIFIERS,
+	LSP_TOKEN_TYPES,
+} from './constants.js'
 
 /**
  * Checks whether an unknown value is a diagnostic severity.
@@ -73,6 +85,34 @@ export const isLSPDiagnosticTag: Guard<LSPDiagnosticTag> = literalOf(LSP_DIAGNOS
  * ```
  */
 export const isLSPTextDocumentSyncKind: Guard<LSPTextDocumentSyncKind> = literalOf(LSP_SYNC_KINDS)
+
+/**
+ * Checks whether an unknown value is a semantic token type the protocol names.
+ *
+ * @param value - The value to inspect.
+ * @returns True if the value is a protocol semantic token type; false otherwise.
+ *
+ * @example
+ * ```ts
+ * isLSPTokenType('keyword') // true
+ * isLSPTokenType('selfKeyword') // false
+ * ```
+ */
+export const isLSPTokenType: Guard<LSPTokenType> = literalOf(LSP_TOKEN_TYPES)
+
+/**
+ * Checks whether an unknown value is a semantic token modifier the protocol names.
+ *
+ * @param value - The value to inspect.
+ * @returns True if the value is a protocol semantic token modifier; false otherwise.
+ *
+ * @example
+ * ```ts
+ * isLSPTokenModifier('readonly') // true
+ * isLSPTokenModifier('mutable') // false
+ * ```
+ */
+export const isLSPTokenModifier: Guard<LSPTokenModifier> = literalOf(LSP_TOKEN_MODIFIERS)
 
 /**
  * Checks whether an unknown value is an LSP position.
@@ -306,6 +346,72 @@ export function isLSPDiagnosticOptions(value: unknown): value is LSPDiagnosticOp
 }
 
 /**
+ * Checks whether an unknown value is a semantic token legend.
+ *
+ * @param value - The value to inspect.
+ * @returns True if the value is a semantic token legend; false otherwise.
+ *
+ * @example
+ * ```ts
+ * isLSPSemanticTokensLegend({ tokenTypes: ['keyword'], tokenModifiers: [] }) // true
+ * isLSPSemanticTokensLegend({ tokenTypes: ['keyword'] }) // false
+ * ```
+ */
+export function isLSPSemanticTokensLegend(value: unknown): value is LSPSemanticTokensLegend {
+	if (!isRecord(value)) return false
+	return holds(() => arrayOf(isString)(value.tokenTypes) && arrayOf(isString)(value.tokenModifiers))
+}
+
+/**
+ * Checks whether an unknown value is semantic token provider options.
+ *
+ * @param value - The value to inspect.
+ * @returns True if the value is semantic token provider options; false otherwise.
+ *
+ * @example
+ * ```ts
+ * const legend = { tokenTypes: ['keyword'], tokenModifiers: [] }
+ * isLSPSemanticTokensOptions({ legend, full: { delta: true } }) // true
+ * isLSPSemanticTokensOptions({ full: true }) // false
+ * ```
+ */
+export function isLSPSemanticTokensOptions(value: unknown): value is LSPSemanticTokensOptions {
+	if (!isRecord(value)) return false
+	return holds(() => {
+		if (!isLSPSemanticTokensLegend(value.legend)) return false
+		if (!optionalOf(unionOf(isBoolean, isRecord))(value.range)) return false
+		const full = value.full
+		if (full === undefined || isBoolean(full)) return true
+		return isRecord(full) && optionalOf(isBoolean)(full.delta)
+	})
+}
+
+/**
+ * Checks whether an unknown value is an encoded semantic token result.
+ *
+ * @remarks
+ * The check reads each integer alone. {@link readLSPTokens} decides whether the integers form whole
+ * tokens the legend names.
+ *
+ * @param value - The value to inspect.
+ * @returns True if the value is an encoded semantic token result; false otherwise.
+ *
+ * @example
+ * ```ts
+ * isLSPSemanticTokens({ data: [0, 0, 5, 0, 0] }) // true
+ * isLSPSemanticTokens({ data: [0, -1, 5, 0, 0] }) // false
+ * ```
+ */
+export function isLSPSemanticTokens(value: unknown): value is LSPSemanticTokens {
+	if (!isRecord(value)) return false
+	return holds(
+		() =>
+			(value.resultId === undefined || isString(value.resultId)) &&
+			arrayOf(isNonNegativeInteger)(value.data),
+	)
+}
+
+/**
  * Checks whether an unknown value is server capabilities this client can consume.
  *
  * @param value - The value to inspect.
@@ -325,7 +431,10 @@ export function isLSPServerCapabilities(value: unknown): value is LSPServerCapab
 			optionalOf(unionOf(isLSPTextDocumentSyncKind, isLSPTextDocumentSyncOptions))(
 				value.textDocumentSync,
 			) &&
-			(value.diagnosticProvider === undefined || isLSPDiagnosticOptions(value.diagnosticProvider)),
+			(value.diagnosticProvider === undefined ||
+				isLSPDiagnosticOptions(value.diagnosticProvider)) &&
+			(value.semanticTokensProvider === undefined ||
+				isLSPSemanticTokensOptions(value.semanticTokensProvider)),
 	)
 }
 

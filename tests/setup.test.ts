@@ -8,12 +8,15 @@ describe('setup', () => {
 	it('exports the expected shared fixtures and constants', () => {
 		expect(Object.keys(setup).sort()).toEqual(
 			[
+				'answerFixtureOpen',
 				'createFactoryTransport',
 				'LookalikeError',
 				'LSPFixtureTransport',
 				'LSPNotice',
 				'LSPObservation',
 				'LSP_FRAME_REFUSALS',
+				'LSP_TOKEN_CAPABILITIES',
+				'LSP_TOKEN_LEGEND',
 				'WireRange',
 				'WORKSPACE_ROOT',
 			].sort(),
@@ -56,6 +59,33 @@ describe('setup', () => {
 		await expect(transport.start()).resolves.toBeUndefined()
 		await expect(transport.send(new Uint8Array([1, 2]))).resolves.toBe(true)
 		await expect(transport.close()).resolves.toBeUndefined()
+	})
+
+	it('answers a document open alone with an empty publication for its URI', () => {
+		const transport = new setup.LSPFixtureTransport({
+			capabilities: setup.LSP_TOKEN_CAPABILITIES,
+		})
+		const chunks = createRecorder<[Uint8Array]>()
+		transport.emitter.on('chunk', chunks.handler)
+
+		setup.answerFixtureOpen(transport, { jsonrpc: '2.0', method: LSP_METHODS.close, params: {} })
+		expect(chunks.count).toBe(0)
+		setup.answerFixtureOpen(transport, {
+			jsonrpc: '2.0',
+			method: LSP_METHODS.open,
+			params: { textDocument: { uri: 'file:///workspace/open.ts' } },
+		})
+
+		expect(chunks.calls).toEqual([
+			[
+				encodeLSPMessage({
+					jsonrpc: '2.0',
+					method: LSP_METHODS.publish,
+					params: { uri: 'file:///workspace/open.ts', diagnostics: [] },
+				}),
+			],
+		])
+		expect(setup.LSP_TOKEN_CAPABILITIES.semanticTokensProvider?.legend).toBe(setup.LSP_TOKEN_LEGEND)
 	})
 
 	it('drives LSPFixtureTransport lifecycle, framing, events, and deferred release', async () => {

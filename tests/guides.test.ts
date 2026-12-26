@@ -43,8 +43,14 @@ await new GuideCommand({
 	const { isRecord, parseJSON } = await import('@orkestrel/contract')
 	const { computeSymbolKey, findMissingSymbols } = await import('@orkestrel/guide')
 	const { requireValue } = await import('@orkestrel/test')
-	const { encodeLSPMessage, LSP_CAPABILITIES, readLSPBody, readLSPHeader, scanLSPBoundary } =
-		await import('@src/core')
+	const {
+		encodeLSPMessage,
+		LSP_CAPABILITIES,
+		readLSPBody,
+		readLSPHeader,
+		readLSPTokens,
+		scanLSPBoundary,
+	} = await import('@src/core')
 	const { isJSONRPCNotification } = await import('@orkestrel/jsonrpc')
 	const { describe, expect, it } = await import('vitest')
 	const own = requireValue(
@@ -166,6 +172,34 @@ await new GuideCommand({
 		it('states that advertisement in the client guide', () => {
 			expect(requireValue(files[GUIDE_SPEC], `Missing file: ${GUIDE_SPEC}`)).toContain(
 				'The client advertises `utf-16` as its only position encoding.',
+			)
+		})
+	})
+
+	// The decoding fence claims the absolute starts and the modifier names three encoded tokens yield.
+	describe('decoding semantic token data', () => {
+		it('reads the starts and the modifiers the decoding fence states', () => {
+			const legend = {
+				tokenTypes: ['keyword', 'variable'],
+				tokenModifiers: ['declaration', 'readonly'],
+			}
+			const tokens = readLSPTokens([0, 0, 5, 0, 0, 0, 6, 5, 1, 3, 1, 2, 6, 0, 0], legend)
+
+			expect(tokens.map((token) => token.range.start)).toStrictEqual([
+				{ line: 0, character: 0 },
+				{ line: 0, character: 6 },
+				{ line: 1, character: 2 },
+			])
+			expect(tokens[1]?.modifiers).toStrictEqual(['declaration', 'readonly'])
+		})
+
+		it('states those values in the guide', () => {
+			const text = requireValue(files[GUIDE_SPEC], `Missing file: ${GUIDE_SPEC}`).replace(
+				/\s+/g,
+				' ',
+			)
+			expect(text).toContain(
+				'`starts` reads `{ line: 0, character: 0 }`, `{ line: 0, character: 6 }`, and `{ line: 1, character: 2 }`, and `modifiers` reads `declaration` and `readonly`.',
 			)
 		})
 	})

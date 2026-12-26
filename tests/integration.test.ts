@@ -1,4 +1,10 @@
-import { createLSPClient } from '@src/core'
+import {
+	createLSPClient,
+	isLSPTokenModifier,
+	isLSPTokenType,
+	LSP_TOKEN_MODIFIERS,
+	LSP_TOKEN_TYPES,
+} from '@src/core'
 import { LSPObservation } from './setup.js'
 import { createLSPStdioTransport } from '@src/server'
 import {
@@ -7,6 +13,8 @@ import {
 	dropMatrixRow,
 	executeScenarios,
 	filterMatrixDistinct,
+	filterMatrixRows,
+	parseMatrix,
 	replaceMatrixObserved,
 	replaceMatrixOutcome,
 	replaceMatrixWhy,
@@ -23,15 +31,29 @@ import {
 import { destroyScratch, createScratch, isRunning, readMatrix } from '@orkestrel/test/server'
 import {
 	collectLSPClientTransitionCases,
+	collectLSPTokenCases,
 	createLSPClientScenarioContext,
+	createTypeScriptOptions,
 	LSP_CLIENT_MATRIX_EVENTS,
 	LSP_CLIENT_MATRIX_STATES,
 	LSP_CLIENT_SCENARIOS,
 	LSP_CLIENT_SPOKEN_RULES,
+	LSP_TOKEN_DOCUMENTS,
+	LSP_TOKEN_INPUTS,
+	LSP_TOKEN_PHASES,
+	LSP_TOKEN_PROVIDERS,
+	LSP_TOKEN_REFUSALS,
+	LSP_TOKEN_SETTLEMENTS,
+	LSP_TOKEN_SIGNALS,
+	LSP_TOKEN_SPOKEN_RULES,
+	LSP_TOKEN_SUBJECTS,
 	OXLINT_CODE,
 	OXLINT_DOCUMENT,
 	OXLINT_FILES,
 	createOxlintOptions,
+	readLSPTokenCase,
+	TYPESCRIPT_DOCUMENT,
+	TYPESCRIPT_FILES,
 	waitForReaped,
 } from './setupServer.js'
 import { join } from 'node:path'
@@ -92,14 +114,76 @@ describe('core client over the server stdio transport', () => {
 		}
 		expect(transport.pid).toBeUndefined()
 	}, 30_000)
+
+	// The TypeScript server fits its legend and its diagnostic tags to the client's advertisement, so
+	// an advertisement that names neither empties the legend and drops the `Deprecated` tag.
+	it('reads real TypeScript semantic tokens and a deprecation tag through the client', async () => {
+		const scratch = createScratch({ prefix: 'lsp-typescript-', files: TYPESCRIPT_FILES })
+		const transport = createLSPStdioTransport(createTypeScriptOptions(scratch.path, 2_000))
+		const client = createLSPClient({
+			transport,
+			workspace: pathToFileURL(scratch.path).href,
+			timeout: 10_000,
+		})
+		const uri = pathToFileURL(join(scratch.path, 'main.ts')).href
+		const lines = TYPESCRIPT_DOCUMENT.split('\n')
+		try {
+			await client.start()
+			const legend = client.capabilities?.semanticTokensProvider?.legend
+			expect(legend?.tokenTypes.length).toBeGreaterThan(0)
+			expect(legend?.tokenTypes.every(isLSPTokenType)).toBe(true)
+			expect(legend?.tokenModifiers.every(isLSPTokenModifier)).toBe(true)
+			expect(legend?.tokenTypes.length).toBeLessThanOrEqual(LSP_TOKEN_TYPES.length)
+			expect(legend?.tokenModifiers.length).toBeLessThanOrEqual(LSP_TOKEN_MODIFIERS.length)
+
+			const signal = AbortSignal.timeout(10_000)
+			const diagnostics = await client.open(
+				{ uri, languageId: 'typescript', version: 1, text: TYPESCRIPT_DOCUMENT },
+				{ signal },
+			)
+			expect(diagnostics.flatMap((diagnostic) => diagnostic.tags ?? [])).toContain(2)
+
+			const tokens = await client.tokens(uri, { signal })
+			expect(
+				tokens.map(({ range, type, modifiers }) =>
+					[
+						lines[range.start.line]?.slice(range.start.character, range.end.character),
+						type,
+						...modifiers,
+					].join(' '),
+				),
+			).toStrictEqual([
+				'legacy function declaration',
+				'value parameter declaration',
+				'value parameter',
+				'length property readonly defaultLibrary',
+				'total variable declaration readonly',
+				'legacy function',
+			])
+			await client.close(uri)
+			await expect(client.tokens(uri, { signal })).rejects.toMatchObject({ code: 'protocol' })
+		} finally {
+			await client.destroy()
+			await destroyScratch(scratch)
+		}
+	}, 30_000)
 })
 
 const MATRIX_DIRECTORY = fileURLToPath(new URL('./fixtures/matrices', import.meta.url))
 const LSP_MATRIX = readMatrix(MATRIX_DIRECTORY, 'lsp')
+const LIFECYCLE_MATRIX = filterMatrixRows(LSP_MATRIX, (row) => row.section === 'Client lifecycle')
+const DECODER_MATRIX = filterMatrixRows(LSP_MATRIX, (row) => row.section === 'Token decoding')
+const REQUEST_MATRIX = filterMatrixRows(LSP_MATRIX, (row) => row.section === 'Token request')
 
 describe('LSP client decision matrix', () => {
 	it('passes structural and static conflict scans across ruled and today views', () => {
-		expect(LSP_MATRIX.rows).toHaveLength(40)
+		expect(LIFECYCLE_MATRIX.rows).toHaveLength(40)
+		expect(DECODER_MATRIX.rows).toHaveLength(LSP_TOKEN_INPUTS.length)
+		expect(LSP_MATRIX.rows).toStrictEqual([
+			...LIFECYCLE_MATRIX.rows,
+			...DECODER_MATRIX.rows,
+			...REQUEST_MATRIX.rows,
+		])
 		expect(LSP_MATRIX.findings).toEqual([])
 		expect(scanMatrix(LSP_MATRIX)).toEqual([])
 		expect(scanMatrixConflicts(LSP_MATRIX.rows, 'ruled')).toEqual([])
@@ -109,7 +193,7 @@ describe('LSP client decision matrix', () => {
 
 	it('proves state-event completeness, determinism, reachability, and zero sinks', () => {
 		expect(
-			scanMatrixTransitions(LSP_MATRIX, {
+			scanMatrixTransitions(LIFECYCLE_MATRIX, {
 				states: LSP_CLIENT_MATRIX_STATES,
 				events: LSP_CLIENT_MATRIX_EVENTS,
 				initial: ['idle'],
@@ -118,7 +202,7 @@ describe('LSP client decision matrix', () => {
 			}),
 		).toEqual([])
 		expect(
-			scanMatrixTransitions(LSP_MATRIX, {
+			scanMatrixTransitions(LIFECYCLE_MATRIX, {
 				states: LSP_CLIENT_MATRIX_STATES,
 				events: LSP_CLIENT_MATRIX_EVENTS,
 				initial: ['idle'],
@@ -129,8 +213,8 @@ describe('LSP client decision matrix', () => {
 	})
 
 	it('covers every declared lifecycle state and event catalog value', () => {
-		expect(scanMatrixUnlisted(LSP_MATRIX, 'from', LSP_CLIENT_MATRIX_STATES)).toEqual([])
-		expect(scanMatrixUnlisted(LSP_MATRIX, 'event', LSP_CLIENT_MATRIX_EVENTS)).toEqual([])
+		expect(scanMatrixUnlisted(LIFECYCLE_MATRIX, 'from', LSP_CLIENT_MATRIX_STATES)).toEqual([])
+		expect(scanMatrixUnlisted(LIFECYCLE_MATRIX, 'event', LSP_CLIENT_MATRIX_EVENTS)).toEqual([])
 	})
 
 	it('matches real LSPClient executions with zero silent or idle rows', async () => {
@@ -138,18 +222,18 @@ describe('LSP client decision matrix', () => {
 		const subjects = cases.map((entry) => entry.subject)
 
 		expect(cases).toHaveLength(40)
-		expect(scanMatrixCases(LSP_MATRIX, cases, 'today')).toEqual([])
-		expect(scanMatrixCases(LSP_MATRIX, cases, 'ruled')).toEqual([])
-		expect(scanMatrixSilent(LSP_MATRIX, subjects, 'to', 'today')).toEqual([])
-		expect(scanMatrixSilent(LSP_MATRIX, subjects, 'outcome', 'today')).toEqual([])
-		expect(scanMatrixSilent(LSP_MATRIX, subjects, 'capabilities', 'today')).toEqual([])
-		expect(scanMatrixSilent(LSP_MATRIX, subjects, 'emits', 'today')).toEqual([])
-		expect(scanMatrixIdle(LSP_MATRIX, subjects, 'today')).toEqual([])
-		expect(scanMatrixIdle(LSP_MATRIX, subjects, 'ruled')).toEqual([])
+		expect(scanMatrixCases(LIFECYCLE_MATRIX, cases, 'today')).toEqual([])
+		expect(scanMatrixCases(LIFECYCLE_MATRIX, cases, 'ruled')).toEqual([])
+		expect(scanMatrixSilent(LIFECYCLE_MATRIX, subjects, 'to', 'today')).toEqual([])
+		expect(scanMatrixSilent(LIFECYCLE_MATRIX, subjects, 'outcome', 'today')).toEqual([])
+		expect(scanMatrixSilent(LIFECYCLE_MATRIX, subjects, 'capabilities', 'today')).toEqual([])
+		expect(scanMatrixSilent(LIFECYCLE_MATRIX, subjects, 'emits', 'today')).toEqual([])
+		expect(scanMatrixIdle(LIFECYCLE_MATRIX, subjects, 'today')).toEqual([])
+		expect(scanMatrixIdle(LIFECYCLE_MATRIX, subjects, 'ruled')).toEqual([])
 	})
 
 	it('grounds every prose rationale concept in its checked condition columns', () => {
-		expect(scanMatrixSpoken(LSP_MATRIX, LSP_CLIENT_SPOKEN_RULES)).toEqual([])
+		expect(scanMatrixSpoken(LIFECYCLE_MATRIX, LSP_CLIENT_SPOKEN_RULES)).toEqual([])
 	})
 
 	it('executes sequential statechart scenarios against real LSPClient instances', async () => {
@@ -165,7 +249,7 @@ describe('LSP client decision matrix', () => {
 
 describe('LSP matrix planted-fault negative controls', () => {
 	it('catches a dropped transition row through transition and case scanners', async () => {
-		const mutated = dropMatrixRow(LSP_MATRIX, 'lsp-1')
+		const mutated = dropMatrixRow(LIFECYCLE_MATRIX, 'lsp-1')
 		const transitionFindings = scanMatrixTransitions(mutated, {
 			states: LSP_CLIENT_MATRIX_STATES,
 			events: LSP_CLIENT_MATRIX_EVENTS,
@@ -180,14 +264,14 @@ describe('LSP matrix planted-fault negative controls', () => {
 	})
 
 	it('catches a planted conflicting outcome through scanMatrix', () => {
-		const mutated = appendMatrixConflict(LSP_MATRIX, 'lsp-1', 'outcome', 'closed', 'lsp-999')
+		const mutated = appendMatrixConflict(LIFECYCLE_MATRIX, 'lsp-1', 'outcome', 'closed', 'lsp-999')
 		const findings = scanMatrix(mutated)
 
 		expect(findings.some((finding) => finding.rule === 'conflict')).toBe(true)
 	})
 
 	it('catches an unlisted catalog value through scanMatrixUnlisted', () => {
-		const findings = scanMatrixUnlisted(LSP_MATRIX, 'event', [
+		const findings = scanMatrixUnlisted(LIFECYCLE_MATRIX, 'event', [
 			...LSP_CLIENT_MATRIX_EVENTS,
 			'reconnect',
 		])
@@ -196,7 +280,7 @@ describe('LSP matrix planted-fault negative controls', () => {
 	})
 
 	it('catches an unreachable state through scanMatrixTransitions', () => {
-		const findings = scanMatrixTransitions(LSP_MATRIX, {
+		const findings = scanMatrixTransitions(LIFECYCLE_MATRIX, {
 			states: [...LSP_CLIENT_MATRIX_STATES, 'orphaned'],
 			events: LSP_CLIENT_MATRIX_EVENTS,
 			initial: ['idle'],
@@ -213,7 +297,7 @@ describe('LSP matrix planted-fault negative controls', () => {
 	})
 
 	it('catches a terminal-state exit through scanMatrixTransitions', () => {
-		const mutated = replaceMatrixOutcome(LSP_MATRIX, 'lsp-33', 'to', 'ready')
+		const mutated = replaceMatrixOutcome(LIFECYCLE_MATRIX, 'lsp-33', 'to', 'ready')
 		const findings = scanMatrixTransitions(mutated, {
 			states: LSP_CLIENT_MATRIX_STATES,
 			events: LSP_CLIENT_MATRIX_EVENTS,
@@ -233,7 +317,7 @@ describe('LSP matrix planted-fault negative controls', () => {
 
 	it('catches an ungrounded prose concept through scanMatrixSpoken', () => {
 		const mutated = replaceMatrixWhy(
-			LSP_MATRIX,
+			LIFECYCLE_MATRIX,
 			'lsp-1',
 			'Sends notification without naming an event.',
 		)
@@ -254,7 +338,8 @@ describe('LSP matrix planted-fault negative controls', () => {
 
 		const diverged =
 			target !== undefined ? replaceMatrixObserved(target, 'emits', 'exit') : undefined
-		const findings = diverged !== undefined ? scanMatrixCases(LSP_MATRIX, [diverged], 'today') : []
+		const findings =
+			diverged !== undefined ? scanMatrixCases(LIFECYCLE_MATRIX, [diverged], 'today') : []
 
 		expect(
 			findings.some(
@@ -263,4 +348,114 @@ describe('LSP matrix planted-fault negative controls', () => {
 			),
 		).toBe(true)
 	})
+})
+
+describe('LSP token decoding matrix', () => {
+	const cases = LSP_TOKEN_INPUTS.map(readLSPTokenCase)
+	const subjects = cases.map((entry) => entry.subject)
+
+	it('rules on every data class and every refusal the decoder makes', () => {
+		expect(
+			scanMatrixUnlisted(
+				DECODER_MATRIX,
+				'data',
+				LSP_TOKEN_INPUTS.map((input) => input.name),
+			),
+		).toEqual([])
+		expect(new Set(cases.map((entry) => entry.observed.refusal))).toStrictEqual(
+			new Set(['none', ...Object.values(LSP_TOKEN_REFUSALS)]),
+		)
+	})
+
+	it('matches the real decoder with zero silent or idle rows', () => {
+		expect(scanMatrixCases(DECODER_MATRIX, cases, 'today')).toEqual([])
+		expect(scanMatrixSilent(DECODER_MATRIX, subjects, 'decoded', 'today')).toEqual([])
+		expect(scanMatrixSilent(DECODER_MATRIX, subjects, 'refusal', 'today')).toEqual([])
+		expect(scanMatrixIdle(DECODER_MATRIX, subjects, 'today')).toEqual([])
+		expect(scanMatrixSpoken(DECODER_MATRIX, LSP_TOKEN_SPOKEN_RULES)).toEqual([])
+	})
+
+	it.each(DECODER_MATRIX.rows)('catches the loss of row $id', (row) => {
+		const findings = scanMatrixCases(dropMatrixRow(DECODER_MATRIX, row.id), cases, 'today')
+
+		expect(findings).toHaveLength(1)
+		expect(findings[0]?.detail).toContain('no row matches')
+	})
+
+	it('catches an extra row and a changed outcome', () => {
+		const extra = parseMatrix(
+			'lsp',
+			[
+				'# Token decoding',
+				'Which class is unknown?',
+				'## Reading',
+				'- One row.',
+				'## Axes',
+				'| column | part | from |',
+				'| --- | --- | --- |',
+				'| data | condition | planted |',
+				'| decoded | outcome | planted |',
+				'## Token decoding',
+				'| id | data | decoded | why | state | today |',
+				'| --- | --- | --- | --- | --- | --- |',
+				'| lsp-999 | reversed | tokens | Names a class no input supplies. | holds | |',
+			]
+				.join('\n\n')
+				.replaceAll('|\n\n|', '|\n|'),
+		)
+		expect(extra.rows).toHaveLength(1)
+		const widened = { ...DECODER_MATRIX, rows: [...DECODER_MATRIX.rows, ...extra.rows] }
+		expect(scanMatrixIdle(widened, subjects, 'today').map((finding) => finding.id)).toEqual([
+			'lsp-999',
+		])
+
+		const changed = replaceMatrixOutcome(DECODER_MATRIX, 'lsp-58', 'span', '2:12 to 2:14')
+		expect(scanMatrixCases(changed, cases, 'today').map((finding) => finding.id)).toEqual([
+			'lsp-58',
+		])
+	})
+})
+
+describe('LSP token request matrix', () => {
+	it('rules on every value of every request axis', () => {
+		const axes = [
+			['phase', LSP_TOKEN_PHASES],
+			['document', LSP_TOKEN_DOCUMENTS],
+			['provider', Object.keys(LSP_TOKEN_PROVIDERS)],
+			['signal', LSP_TOKEN_SIGNALS],
+			['result', LSP_TOKEN_SETTLEMENTS],
+		] as const
+		for (const [column, values] of axes) {
+			const named = new Set(LSP_TOKEN_SUBJECTS.map((subject) => subject[column]))
+			expect(named).toStrictEqual(new Set(values))
+		}
+		expect(LSP_TOKEN_SUBJECTS).toHaveLength(
+			axes.reduce((size, [, values]) => size * values.length, 1),
+		)
+		expect(scanMatrixUnlisted(REQUEST_MATRIX, 'result', LSP_TOKEN_SETTLEMENTS)).toEqual([])
+		expect(
+			scanMatrixUnlisted(REQUEST_MATRIX, 'provider', Object.keys(LSP_TOKEN_PROVIDERS)),
+		).toEqual([])
+		expect(scanMatrixSpoken(REQUEST_MATRIX, LSP_TOKEN_SPOKEN_RULES)).toEqual([])
+	})
+
+	it('matches a real client at every combination and catches each planted fault', async () => {
+		const cases = await collectLSPTokenCases()
+		const subjects = cases.map((entry) => entry.subject)
+
+		expect(scanMatrixCases(REQUEST_MATRIX, cases, 'today')).toEqual([])
+		expect(scanMatrixSilent(REQUEST_MATRIX, subjects, 'answer', 'today')).toEqual([])
+		expect(scanMatrixSilent(REQUEST_MATRIX, subjects, 'wire', 'today')).toEqual([])
+		expect(scanMatrixIdle(REQUEST_MATRIX, subjects, 'today')).toEqual([])
+		for (const row of REQUEST_MATRIX.rows) {
+			const dropped = scanMatrixCases(dropMatrixRow(REQUEST_MATRIX, row.id), cases, 'today')
+			expect(dropped.length).toBeGreaterThan(0)
+			expect(dropped.every((finding) => finding.detail.includes('no row matches'))).toBe(true)
+			const changed = replaceMatrixOutcome(REQUEST_MATRIX, row.id, 'answer', 'planted')
+			expect(
+				scanMatrixCases(changed, cases, 'today').every((finding) => finding.id === row.id),
+			).toBe(true)
+			expect(scanMatrixCases(changed, cases, 'today').length).toBeGreaterThan(0)
+		}
+	}, 30_000)
 })

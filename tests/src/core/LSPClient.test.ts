@@ -1,8 +1,21 @@
 import type { JSONRPCMessage, JSONRPCRequest } from '@orkestrel/jsonrpc'
 import type { LSPExit, LSPTextDocumentSyncKind } from '@src/core'
-import { encodeLSPMessage, isLSPError, LSPClient, LSPError, LSP_METHODS } from '@src/core'
+import {
+	encodeLSPMessage,
+	isLSPError,
+	LSP_METHODS,
+	LSP_TOKEN_MODIFIERS,
+	LSP_TOKEN_TYPES,
+	LSPClient,
+	LSPError,
+} from '@src/core'
 import { isJSONRPCRequest, JSONRPC_METHOD_NOT_FOUND } from '@orkestrel/jsonrpc'
-import { LSPFixtureTransport, LSPObservation } from '../../setup.js'
+import {
+	answerFixtureOpen,
+	LSP_TOKEN_CAPABILITIES,
+	LSPFixtureTransport,
+	LSPObservation,
+} from '../../setup.js'
 import { createRecorder, waitForDelay } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 
@@ -100,8 +113,24 @@ describe('LSPClient', () => {
 				general: { positionEncodings: ['utf-16'] },
 				textDocument: {
 					synchronization: {},
-					publishDiagnostics: {},
-					diagnostic: {},
+					publishDiagnostics: {
+						relatedInformation: true,
+						tagSupport: { valueSet: [1, 2] },
+						codeDescriptionSupport: true,
+					},
+					diagnostic: {
+						relatedInformation: true,
+						tagSupport: { valueSet: [1, 2] },
+						codeDescriptionSupport: true,
+					},
+					semanticTokens: {
+						requests: { full: true },
+						tokenTypes: [...LSP_TOKEN_TYPES],
+						tokenModifiers: [...LSP_TOKEN_MODIFIERS],
+						formats: ['relative'],
+						overlappingTokenSupport: true,
+						multilineTokenSupport: false,
+					},
 				},
 			},
 		})
@@ -1305,6 +1334,41 @@ describe('LSPClient', () => {
 		await client.destroy()
 	})
 
+	it('rejects a pulled diagnostic wait as closed when its document closes', async () => {
+		const uri = 'file:///workspace/pull-close.ts'
+		const transport = new LSPFixtureTransport({
+			capabilities: {
+				textDocumentSync: 1,
+				diagnosticProvider: { interFileDependencies: false, workspaceDiagnostics: false },
+			},
+		})
+		const client = new LSPClient({ transport, workspace: 'file:///workspace' })
+		await client.start()
+		const diagnostics = client.open(
+			{ uri, languageId: 'typescript', version: 1, text: '' },
+			{ signal: new AbortController().signal },
+		)
+		diagnostics.catch(() => {})
+		await waitForDelay()
+		const request = transport.request(LSP_METHODS.diagnostic)
+		if (request === undefined) throw new Error('Expected a diagnostic request')
+
+		await client.close(uri)
+		transport.receive({
+			jsonrpc: '2.0',
+			id: request.id,
+			result: { kind: 'full', items: [] },
+		})
+
+		await expect(diagnostics).rejects.toMatchObject({ code: 'closed' })
+		expect(transport.messages).toContainEqual({
+			jsonrpc: '2.0',
+			method: LSP_METHODS.cancel,
+			params: { id: request.id },
+		})
+		await client.destroy()
+	})
+
 	it('destroys in shutdown exit close order', async () => {
 		const transport = new LSPFixtureTransport()
 		const client = new LSPClient({ transport, workspace: 'file:///workspace' })
@@ -1800,6 +1864,175 @@ describe('LSPClient', () => {
 		await waitForDelay()
 
 		await expect(client.close(uri)).resolves.toBeUndefined()
+		await client.destroy()
+	})
+})
+
+describe('LSPClient semantic tokens', () => {
+	it('resolves the tokens of an open document at absolute positions', async () => {
+		const uri = 'file:///workspace/tokens.ts'
+		const transport = new LSPFixtureTransport({
+			capabilities: LSP_TOKEN_CAPABILITIES,
+			handler: (peer, message) => {
+				answerFixtureOpen(peer, message)
+				if (isJSONRPCRequest(message) && message.method === LSP_METHODS.tokens)
+					peer.receive({
+						jsonrpc: '2.0',
+						id: message.id,
+						result: { resultId: 'result-a', data: [0, 0, 5, 0, 0, 1, 2, 4, 2, 1] },
+					})
+			},
+		})
+		const client = new LSPClient({ transport, workspace: 'file:///workspace' })
+		await client.start()
+		const signal = new AbortController().signal
+		await client.open({ uri, languageId: 'typescript', version: 1, text: '' }, { signal })
+
+		const tokens = await client.tokens(uri, { signal })
+
+		expect(tokens).toStrictEqual([
+			{
+				range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } },
+				type: 'keyword',
+				modifiers: [],
+			},
+			{
+				range: { start: { line: 1, character: 2 }, end: { line: 1, character: 6 } },
+				type: 'selfKeyword',
+				modifiers: ['declaration'],
+			},
+		])
+		expect(transport.request(LSP_METHODS.tokens)).toMatchObject({
+			method: 'textDocument/semanticTokens/full',
+			params: { textDocument: { uri } },
+		})
+		await client.destroy()
+	})
+
+	it('resolves tokens after the constructor timeout has elapsed', async () => {
+		const uri = 'file:///workspace/slow.ts'
+		const transport = new LSPFixtureTransport({
+			capabilities: LSP_TOKEN_CAPABILITIES,
+			handler: answerFixtureOpen,
+		})
+		const client = new LSPClient({ transport, workspace: 'file:///workspace', timeout: 10 })
+		await client.start()
+		const signal = new AbortController().signal
+		await client.open({ uri, languageId: 'typescript', version: 1, text: '' }, { signal })
+		const tokens = client.tokens(uri, { signal })
+		tokens.catch(() => {})
+		const request = transport.request(LSP_METHODS.tokens)
+		if (request === undefined) throw new Error('Expected a token request')
+
+		// The configured timeout is a scheduled time this request must outlive.
+		await waitForDelay(30)
+		transport.receive({ jsonrpc: '2.0', id: request.id, result: null })
+
+		await expect(tokens).resolves.toStrictEqual([])
+		await client.destroy()
+	})
+
+	it('serves a second token request after an abort cancels the first', async () => {
+		const uri = 'file:///workspace/aborted.ts'
+		const controller = new AbortController()
+		const transport = new LSPFixtureTransport({
+			capabilities: LSP_TOKEN_CAPABILITIES,
+			handler: answerFixtureOpen,
+		})
+		const client = new LSPClient({ transport, workspace: 'file:///workspace' })
+		await client.start()
+		const signal = new AbortController().signal
+		await client.open({ uri, languageId: 'typescript', version: 1, text: '' }, { signal })
+		const aborted = client.tokens(uri, { signal: controller.signal })
+		aborted.catch(() => {})
+		const served = client.tokens(uri, { signal })
+		const requests = transport.messages.filter(
+			(message): message is JSONRPCRequest =>
+				isJSONRPCRequest(message) && message.method === LSP_METHODS.tokens,
+		)
+		const last = requests.at(-1)
+		if (last === undefined) throw new Error('Expected a token request')
+
+		controller.abort('stop')
+		transport.receive({ jsonrpc: '2.0', id: last.id, result: { data: [] } })
+
+		await expect(aborted).rejects.toMatchObject({ code: 'aborted', cause: 'stop' })
+		await expect(served).resolves.toStrictEqual([])
+		expect(requests).toHaveLength(2)
+		expect(
+			transport.messages.filter(
+				(message) => 'method' in message && message.method === LSP_METHODS.cancel,
+			),
+		).toStrictEqual([
+			{ jsonrpc: '2.0', method: LSP_METHODS.cancel, params: { id: requests[0]?.id } },
+		])
+		await client.destroy()
+	})
+
+	it('rejects the token requests of a closed document alone', async () => {
+		const uri = 'file:///workspace/closing.ts'
+		const kept = 'file:///workspace/kept.ts'
+		const transport = new LSPFixtureTransport({
+			capabilities: LSP_TOKEN_CAPABILITIES,
+			handler: answerFixtureOpen,
+		})
+		const client = new LSPClient({ transport, workspace: 'file:///workspace' })
+		await client.start()
+		const signal = new AbortController().signal
+		await client.open({ uri, languageId: 'typescript', version: 1, text: '' }, { signal })
+		await client.open({ uri: kept, languageId: 'typescript', version: 1, text: '' }, { signal })
+		const closing = client.tokens(uri, { signal })
+		closing.catch(() => {})
+		const keeping = client.tokens(kept, { signal })
+		const last = transport.messages.at(-1)
+		if (last === undefined || !isJSONRPCRequest(last)) throw new Error('Expected a token request')
+
+		await client.close(uri)
+		transport.receive({ jsonrpc: '2.0', id: last.id, result: { data: [0, 0, 1, 0, 0] } })
+
+		await expect(closing).rejects.toMatchObject({ code: 'closed', context: { value: uri } })
+		await expect(keeping).resolves.toHaveLength(1)
+		await client.destroy()
+	})
+
+	it('keeps a replacement generation token request when a stale close settles later', async () => {
+		const uri = 'file:///workspace/stale-tokens.ts'
+		const gate = Promise.withResolvers<void>()
+		const closes = new LSPObservation<number>(0)
+		const transport = new LSPFixtureTransport({
+			capabilities: LSP_TOKEN_CAPABILITIES,
+			handler: async (peer, message) => {
+				answerFixtureOpen(peer, message)
+				if ('method' in message && message.method === LSP_METHODS.close) {
+					closes.value += 1
+					if (closes.value === 1) await gate.promise
+				}
+			},
+		})
+		const client = new LSPClient({ transport, workspace: 'file:///workspace' })
+		const signal = new AbortController().signal
+		await client.start()
+		await client.open({ uri, languageId: 'typescript', version: 1, text: '' }, { signal })
+		const first = client.tokens(uri, { signal })
+		first.catch(() => {})
+		const stale = transport.request(LSP_METHODS.tokens)
+		if (stale === undefined) throw new Error('Expected a token request')
+		const closing = client.close(uri)
+
+		transport.exit({ code: 1, signal: null })
+		await expect(first).rejects.toMatchObject({ code: 'closed' })
+		await client.start()
+		await client.open({ uri, languageId: 'typescript', version: 2, text: '' }, { signal })
+		const second = client.tokens(uri, { signal })
+		second.catch(() => {})
+		const live = transport.messages.at(-1)
+		if (live === undefined || !isJSONRPCRequest(live)) throw new Error('Expected a token request')
+		gate.resolve()
+		await closing
+		transport.receive({ jsonrpc: '2.0', id: stale.id, result: { data: [0] } })
+		transport.receive({ jsonrpc: '2.0', id: live.id, result: { data: [0, 0, 1, 0, 0] } })
+
+		await expect(second).resolves.toHaveLength(1)
 		await client.destroy()
 	})
 })

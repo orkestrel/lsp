@@ -5,6 +5,8 @@ import type {
 	LSP_DIAGNOSTIC_TAGS,
 	LSP_ERROR_CODES,
 	LSP_SYNC_KINDS,
+	LSP_TOKEN_MODIFIERS,
+	LSP_TOKEN_TYPES,
 } from './constants.js'
 
 /** Identifies a document by its Language Server Protocol URI. */
@@ -96,9 +98,10 @@ export interface LSPDocumentDiagnosticParams {
 /**
  * Describes a complete or unchanged document diagnostic report.
  *
- * @remarks Transliterates the Language Server Protocol `DocumentDiagnosticReport` union field for
- * field, so the `kind` discriminant carries the protocol's own field name rather than this
- * package's.
+ * @remarks Transliterates the members of the Language Server Protocol `DocumentDiagnosticReport`
+ * union this client reads, field for field, so the `kind` discriminant carries the protocol's own
+ * field name rather than this package's. The client reads no `relatedDocuments` member and
+ * advertises no support for one.
  */
 export type LSPDocumentDiagnosticReport =
 	| {
@@ -107,6 +110,60 @@ export type LSPDocumentDiagnosticReport =
 			readonly items: readonly LSPDiagnostic[]
 	  }
 	| { readonly kind: 'unchanged'; readonly resultId: string }
+
+/** Identifies a semantic token type the protocol names, derived from {@link LSP_TOKEN_TYPES}. */
+export type LSPTokenType = (typeof LSP_TOKEN_TYPES)[number]
+
+/** Identifies a semantic token modifier the protocol names, derived from {@link LSP_TOKEN_MODIFIERS}. */
+export type LSPTokenModifier = (typeof LSP_TOKEN_MODIFIERS)[number]
+
+/**
+ * Describes the token types and modifiers a language server encodes as indexes and bits.
+ *
+ * @remarks Transliterates the Language Server Protocol `SemanticTokensLegend` field for field. A
+ * server can name its own types and modifiers, so both lists carry strings.
+ */
+export interface LSPSemanticTokensLegend {
+	readonly tokenTypes: readonly string[]
+	readonly tokenModifiers: readonly string[]
+}
+
+/**
+ * Describes the semantic token provider features selected by a language server.
+ *
+ * @remarks Transliterates the members of the Language Server Protocol `SemanticTokensOptions` this
+ * client reads, field for field.
+ */
+export interface LSPSemanticTokensOptions {
+	readonly legend: LSPSemanticTokensLegend
+	readonly range?: boolean | Readonly<Record<string, unknown>>
+	readonly full?: boolean | { readonly delta?: boolean }
+}
+
+/**
+ * Describes the encoded semantic tokens of one document.
+ *
+ * @remarks Transliterates the Language Server Protocol `SemanticTokens` structure field for field.
+ * Each token occupies five integers of `data`, positioned relative to the token before it.
+ */
+export interface LSPSemanticTokens {
+	readonly resultId?: string
+	readonly data: readonly number[]
+}
+
+/**
+ * Describes one decoded semantic token at its absolute position.
+ *
+ * @remarks
+ * `type` and `modifiers` carry the names the server's legend declares, which can fall outside
+ * {@link LSPTokenType} and {@link LSPTokenModifier}. Narrow a name through its guard before reading
+ * it as a member of the protocol vocabulary. `modifiers` follows legend order.
+ */
+export interface LSPToken {
+	readonly range: LSPRange
+	readonly type: string
+	readonly modifiers: readonly string[]
+}
 
 /** Identifies a position encoding selected by a language server. */
 export type LSPPositionEncoding = string
@@ -145,13 +202,41 @@ export interface LSPIdentity {
 	readonly version?: string
 }
 
+/**
+ * Describes the diagnostic features this client advertises for a pushed or a pulled report.
+ *
+ * @remarks Transliterates the members of the Language Server Protocol `DiagnosticsCapabilities` this
+ * client sends, field for field.
+ */
+export interface LSPDiagnosticsCapabilities {
+	readonly relatedInformation?: boolean
+	readonly tagSupport?: { readonly valueSet: readonly LSPDiagnosticTag[] }
+	readonly codeDescriptionSupport?: boolean
+}
+
+/**
+ * Describes the semantic token features this client advertises.
+ *
+ * @remarks Transliterates the members of the Language Server Protocol
+ * `SemanticTokensClientCapabilities` this client sends, field for field.
+ */
+export interface LSPSemanticTokensCapabilities {
+	readonly requests: { readonly full?: boolean | { readonly delta?: boolean } }
+	readonly tokenTypes: readonly string[]
+	readonly tokenModifiers: readonly string[]
+	readonly formats: ReadonlyArray<'relative'>
+	readonly overlappingTokenSupport?: boolean
+	readonly multilineTokenSupport?: boolean
+}
+
 /** Describes the Language Server Protocol features this client advertises. */
 export interface LSPClientCapabilities {
 	readonly general?: { readonly positionEncodings?: readonly LSPPositionEncoding[] }
 	readonly textDocument?: {
 		readonly synchronization?: Readonly<Record<string, unknown>>
-		readonly publishDiagnostics?: Readonly<Record<string, unknown>>
-		readonly diagnostic?: Readonly<Record<string, unknown>>
+		readonly publishDiagnostics?: LSPDiagnosticsCapabilities
+		readonly diagnostic?: LSPDiagnosticsCapabilities
+		readonly semanticTokens?: LSPSemanticTokensCapabilities
 	}
 }
 
@@ -178,6 +263,7 @@ export interface LSPServerCapabilities {
 	readonly positionEncoding?: LSPPositionEncoding
 	readonly textDocumentSync?: LSPTextDocumentSync
 	readonly diagnosticProvider?: LSPDiagnosticOptions
+	readonly semanticTokensProvider?: LSPSemanticTokensOptions
 	readonly [capability: string]: unknown
 }
 
@@ -329,6 +415,18 @@ export interface LSPOpenOptions {
 	readonly signal: AbortSignal
 }
 
+/** Configures a semantic token request with the signal that bounds it. */
+export interface LSPTokensOptions {
+	/**
+	 * Aborts the token request without destroying the client.
+	 *
+	 * @remarks
+	 * An already-aborted signal refuses the operation before the request is written. An abort after
+	 * that write rejects the operation with an `LSPError` coded `aborted` and cancels the request.
+	 */
+	readonly signal: AbortSignal
+}
+
 /** Defines the document-oriented behavior exposed by an LSP client. */
 export interface LSPClientInterface {
 	readonly emitter: EmitterInterface<LSPClientEventMap>
@@ -373,10 +471,28 @@ export interface LSPClientInterface {
 	 * released.
 	 * @throws An `LSPError`. Thrown when the client is not ready and when the notification cannot be
 	 * written, coded `closed`; and when the URI is not open, coded `protocol`.
-	 * @remarks A diagnostics wait still pending for that URI is rejected with an `LSPError` coded
-	 * `closed`.
+	 * @remarks A diagnostics wait or a token request still pending for that URI is rejected with an
+	 * `LSPError` coded `closed`, and the request behind it is cancelled.
 	 */
 	close(uri: LSPDocumentURI): Promise<void>
+	/**
+	 * Requests the semantic tokens of an open document and decodes them to absolute positions.
+	 *
+	 * @param uri - The document URI this client opened.
+	 * @param options - The options carrying the cancellation signal that bounds the request.
+	 * @returns A promise that resolves with the decoded tokens in document order, empty when the
+	 * server reports none.
+	 * @throws An `LSPError`. Thrown when `options.signal` is already aborted or aborts before the
+	 * result arrives, coded `aborted`; when the client is not ready, when the request cannot be
+	 * written, and when the document closes, the client is destroyed, or the peer exits before the
+	 * result arrives, coded `closed`; when the URI is not open, when the server offers no
+	 * full-document semantic tokens, and when the result is invalid or does not decode against the
+	 * server's legend, coded `protocol`; and when the server rejects the request, coded `server`.
+	 * @remarks
+	 * The signal controls this operation only. It does not destroy the client, and the configured
+	 * `timeout` does not bound this request.
+	 */
+	tokens(uri: LSPDocumentURI, options: LSPTokensOptions): Promise<readonly LSPToken[]>
 	/**
 	 * Tears down the client within the configured timeout.
 	 *

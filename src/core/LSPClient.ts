@@ -22,6 +22,8 @@ import type {
 	LSPServerCapabilities,
 	LSPSessionInterface,
 	LSPTextDocumentItem,
+	LSPToken,
+	LSPTokensOptions,
 	LSPTransportInterface,
 } from './types.js'
 import { Emitter } from '@orkestrel/emitter'
@@ -34,21 +36,23 @@ import {
 } from '@orkestrel/jsonrpc'
 import { LSP_CAPABILITIES, LSP_METHODS, LSP_TIMEOUT } from './constants.js'
 import { LSPError, isLSPError } from './errors.js'
-import { encodeLSPMessage, waitForDeadline } from './helpers.js'
+import { encodeLSPMessage, readLSPTokens, waitForDeadline } from './helpers.js'
 import { LSPSession } from './LSPSession.js'
 import {
 	isLSPDocumentDiagnosticReport,
 	isLSPInitializeResult,
 	isLSPPublishDiagnosticsParams,
+	isLSPSemanticTokens,
 } from './validators.js'
 
 /**
  * Drives a Language Server Protocol peer through an injected byte transport.
  *
  * @remarks
- * The client advertises UTF-16 positions, owns opened document URIs until they are closed, and
- * selects pull or push diagnostics from the server's initialize result. Monotonic identifiers and
- * signal-bound pending entries correlate request outcomes.
+ * The client advertises UTF-16 positions, owns opened document URIs until they are closed, selects
+ * pull or push diagnostics from the server's initialize result, and decodes the semantic tokens of an
+ * open document against the server's legend. Monotonic identifiers and signal-bound pending entries
+ * correlate request outcomes.
  *
  * @example
  * ```ts
@@ -86,7 +90,10 @@ export class LSPClient implements LSPClientInterface {
 	readonly #chunk: (chunk: Uint8Array) => void
 	readonly #exit: (exit: LSPExit) => void
 	readonly #error: (error: unknown) => void
-	readonly #pending = new Map<JSONRPCId, LSPPending<unknown> & { readonly method: string }>()
+	readonly #pending = new Map<
+		JSONRPCId,
+		LSPPending<unknown> & { readonly method: string; readonly uri?: LSPDocumentURI }
+	>()
 	readonly #publications = new Map<LSPDocumentURI, LSPPending<readonly LSPDiagnostic[]>>()
 	#session: LSPSessionInterface | undefined
 	#nextId = 0
@@ -178,14 +185,49 @@ export class LSPClient implements LSPClientInterface {
 		})
 		session.release(uri)
 		if (this.#session !== session) return
-		this.#settlePublication(
-			uri,
-			new LSPError('The document was closed before diagnostics arrived', {
-				code: 'closed',
+		const closed = new LSPError('The document was closed before its result arrived', {
+			code: 'closed',
+			context: { value: uri },
+		})
+		this.#settlePublication(uri, closed, true)
+		for (const [id, pending] of [...this.#pending]) {
+			if (pending.uri === uri && this.#settle(id, closed, true)) this.#cancelRequest(id)
+		}
+	}
+
+	async tokens(uri: LSPDocumentURI, options: LSPTokensOptions): Promise<readonly LSPToken[]> {
+		const signal = options.signal
+		if (signal.aborted)
+			throw new LSPError('The LSP token request was aborted', {
+				code: 'aborted',
+				cause: signal.reason,
+			})
+		const session = this.#session
+		if (this.#lifecycle.phase !== 'ready' || session === undefined)
+			throw new LSPError('The LSP client is closed', { code: 'closed' })
+		if (!session.documents.has(uri))
+			throw new LSPError('The document URI is not open', {
+				code: 'protocol',
 				context: { value: uri },
-			}),
-			true,
+			})
+		const provider = session.capabilities?.semanticTokensProvider
+		if (provider?.full === undefined || provider.full === false)
+			throw new LSPError('The LSP server does not support full-document semantic tokens', {
+				code: 'protocol',
+				context: { value: provider },
+			})
+		const result = await this.#request(
+			LSP_METHODS.tokens,
+			{ textDocument: { uri } },
+			{ uri, signal },
 		)
+		if (result === null) return Object.freeze([])
+		if (!isLSPSemanticTokens(result))
+			throw new LSPError('The LSP server returned invalid semantic tokens', {
+				code: 'protocol',
+				context: { value: result },
+			})
+		return readLSPTokens(result.data, provider.legend)
 	}
 
 	destroy(): Promise<void> {
@@ -288,7 +330,10 @@ export class LSPClient implements LSPClientInterface {
 				: { identifier: session.capabilities.diagnosticProvider.identifier }),
 			...(previous === undefined ? {} : { previousResultId: previous.resultId }),
 		} satisfies LSPDocumentDiagnosticParams
-		const result = await this.#request(LSP_METHODS.diagnostic, params, signal)
+		const result = await this.#request(LSP_METHODS.diagnostic, params, {
+			uri: document.uri,
+			signal,
+		})
 		if (!isLSPDocumentDiagnosticReport(result))
 			throw new LSPError('The LSP server returned an invalid diagnostic report', {
 				code: 'protocol',
@@ -342,7 +387,7 @@ export class LSPClient implements LSPClientInterface {
 	#request(
 		method: string,
 		params?: Readonly<Record<string, unknown>>,
-		signal?: AbortSignal,
+		document?: { readonly uri: LSPDocumentURI; readonly signal: AbortSignal },
 	): Promise<unknown> {
 		this.#nextId += 1
 		const id = this.#nextId
@@ -353,14 +398,21 @@ export class LSPClient implements LSPClientInterface {
 			...(params === undefined ? {} : { params }),
 		}
 		return new Promise<unknown>((resolve, reject) => {
-			const bound = signal ?? AbortSignal.timeout(this.#timeout)
+			const signal = document?.signal ?? AbortSignal.timeout(this.#timeout)
 			const abort =
-				signal === undefined
+				document === undefined
 					? this.#timeoutRequest.bind(this, id, method)
 					: this.#abortRequest.bind(this, id, method, signal)
-			this.#pending.set(id, { resolve, reject, method, signal: bound, abort })
-			bound.addEventListener('abort', abort, { once: true })
-			if (bound.aborted) abort()
+			this.#pending.set(id, {
+				resolve,
+				reject,
+				method,
+				signal,
+				abort,
+				...(document === undefined ? {} : { uri: document.uri }),
+			})
+			signal.addEventListener('abort', abort, { once: true })
+			if (signal.aborted) abort()
 			this.#send(request).then(
 				(written) => {
 					if (!written)

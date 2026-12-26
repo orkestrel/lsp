@@ -2,7 +2,9 @@ import * as core from '@src/core'
 import * as jsonrpc from '@orkestrel/jsonrpc'
 import { LSP_ENCODINGS, LSP_METHODS } from '@src/core'
 import {
+	collectStructureFamily,
 	CONFORMANCE_DECLARED_RANGE,
+	CONFORMANCE_ENUMERATIONS,
 	CONFORMANCE_FORBIDDEN_DEPENDENCY,
 	CONFORMANCE_FORBIDDEN_SOURCE,
 	CONFORMANCE_GUARDS,
@@ -10,7 +12,9 @@ import {
 	CONFORMANCE_LOCK_VERSION,
 	CONFORMANCE_META_VERSION,
 	CONFORMANCE_METHODS,
+	CONFORMANCE_MODEL,
 	CONFORMANCE_NUMERALS,
+	CONFORMANCE_OMISSIONS,
 	CONFORMANCE_STRUCTURES,
 	CONFORMANCE_VALUES,
 	META_MODEL_DIGEST,
@@ -20,6 +24,7 @@ import {
 	PROTOCOL_RELEASE_LINE,
 	readConformanceDrift,
 	readFileDigest,
+	scanStructureClosure,
 } from './setupServer.js'
 import { describe, expect, it } from 'vitest'
 
@@ -90,7 +95,48 @@ describe('LSP value conformance', () => {
 	})
 })
 
+describe('LSP enumeration conformance', () => {
+	it('covers every protocol list the core barrel exports', () => {
+		expect(new Set(CONFORMANCE_ENUMERATIONS.map((row) => row.symbol))).toStrictEqual(
+			new Set(
+				Object.entries(core)
+					.filter(([name, value]) => Array.isArray(value) && name !== 'LSP_ERROR_CODES')
+					.map(([name]) => name),
+			),
+		)
+	})
+
+	it.each(CONFORMANCE_ENUMERATIONS)(
+		'`$symbol` lists every `$enumeration` value in metaModel order',
+		(row) => {
+			expect(row.model.length).toBeGreaterThan(0)
+			expect(row.local).toStrictEqual(row.model)
+		},
+	)
+})
+
 describe('LSP structure conformance', () => {
+	it('accounts for every member of every metaModel structure this package touches', () => {
+		const touched = collectStructureFamily(CONFORMANCE_MODEL, [
+			...CONFORMANCE_STRUCTURES.map((row) => row.structure),
+			...CONFORMANCE_OMISSIONS.map((row) => row.structure),
+		])
+		expect(
+			touched.flatMap((structure) =>
+				scanStructureClosure(
+					CONFORMANCE_MODEL,
+					structure,
+					CONFORMANCE_STRUCTURES.filter((row) => row.structure === structure).map(
+						(row) => row.member,
+					),
+					CONFORMANCE_OMISSIONS.filter((row) => row.structure === structure).flatMap(
+						(row) => row.members,
+					),
+				),
+			),
+		).toStrictEqual([])
+	})
+
 	it('covers exactly the projected structure members this package speaks', () => {
 		expect(new Set(CONFORMANCE_STRUCTURES.map((row) => row.symbol))).toStrictEqual(
 			new Set([
@@ -104,6 +150,23 @@ describe('LSP structure conformance', () => {
 				'LSPClientCapabilities.textDocument.synchronization',
 				'LSPClientCapabilities.textDocument.publishDiagnostics',
 				'LSPClientCapabilities.textDocument.diagnostic',
+				'LSPClientCapabilities.textDocument.publishDiagnostics.relatedInformation',
+				'LSPClientCapabilities.textDocument.publishDiagnostics.tagSupport',
+				'LSPClientCapabilities.textDocument.publishDiagnostics.tagSupport.valueSet',
+				'LSPClientCapabilities.textDocument.publishDiagnostics.codeDescriptionSupport',
+				'LSPClientCapabilities.textDocument.diagnostic.relatedInformation',
+				'LSPClientCapabilities.textDocument.diagnostic.tagSupport',
+				'LSPClientCapabilities.textDocument.diagnostic.tagSupport.valueSet',
+				'LSPClientCapabilities.textDocument.diagnostic.codeDescriptionSupport',
+				'LSPClientCapabilities.textDocument.semanticTokens',
+				'LSPClientCapabilities.textDocument.semanticTokens.requests',
+				'LSPClientCapabilities.textDocument.semanticTokens.requests.full',
+				'LSPClientCapabilities.textDocument.semanticTokens.requests.full.delta',
+				'LSPClientCapabilities.textDocument.semanticTokens.tokenTypes',
+				'LSPClientCapabilities.textDocument.semanticTokens.tokenModifiers',
+				'LSPClientCapabilities.textDocument.semanticTokens.formats',
+				'LSPClientCapabilities.textDocument.semanticTokens.overlappingTokenSupport',
+				'LSPClientCapabilities.textDocument.semanticTokens.multilineTokenSupport',
 				'LSPInitializeResult.capabilities',
 				'LSPInitializeResult.serverInfo',
 				'LSPIdentity.name (client)',
@@ -113,6 +176,16 @@ describe('LSP structure conformance', () => {
 				'LSPServerCapabilities.positionEncoding',
 				'LSPServerCapabilities.textDocumentSync',
 				'LSPServerCapabilities.diagnosticProvider',
+				'LSPServerCapabilities.semanticTokensProvider',
+				'LSPSemanticTokensOptions.legend',
+				'LSPSemanticTokensOptions.range',
+				'LSPSemanticTokensOptions.full',
+				'LSPSemanticTokensOptions.full.delta',
+				'LSPSemanticTokensLegend.tokenTypes',
+				'LSPSemanticTokensLegend.tokenModifiers',
+				'LSP_METHODS.tokens.params.textDocument',
+				'LSPSemanticTokens.resultId',
+				'LSPSemanticTokens.data',
 				'LSPTextDocumentSyncOptions.openClose',
 				'LSPTextDocumentSyncOptions.change',
 				'LSPDiagnosticOptions.identifier',
@@ -186,23 +259,11 @@ describe('LSP structure conformance', () => {
 })
 
 describe('LSP guard conformance', () => {
-	it('covers exactly the exported guards this package publishes', () => {
+	it('covers exactly the protocol guards the core barrel exports', () => {
 		expect(new Set(CONFORMANCE_GUARDS.map((row) => row.symbol))).toStrictEqual(
-			new Set([
-				'isLSPPosition',
-				'isLSPRange',
-				'isLSPLocation',
-				'isLSPCodeDescription',
-				'isLSPDiagnosticRelated',
-				'isLSPDiagnostic',
-				'isLSPPublishDiagnosticsParams',
-				'isLSPDocumentDiagnosticReport',
-				'isLSPIdentity',
-				'isLSPTextDocumentSyncOptions',
-				'isLSPDiagnosticOptions',
-				'isLSPServerCapabilities',
-				'isLSPInitializeResult',
-			]),
+			new Set(
+				Object.keys(core).filter((name) => name.startsWith('isLSP') && name !== 'isLSPError'),
+			),
 		)
 	})
 

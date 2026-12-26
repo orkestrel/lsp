@@ -2,6 +2,7 @@ import type { JSONRPCMessage, JSONRPCNotification, JSONRPCRequest } from '@orkes
 import type {
 	LSPDecodeState,
 	LSPExit,
+	LSPSemanticTokensLegend,
 	LSPServerCapabilities,
 	LSPTransportEventMap,
 	LSPTransportInterface,
@@ -169,6 +170,30 @@ export class WireRange {
 export class LookalikeError extends Error {
 	override readonly name = 'LSPError'
 	readonly code = 'framing'
+}
+
+/** Names the legend the semantic token proofs decode against, one type outside the vocabulary. */
+export const LSP_TOKEN_LEGEND: LSPSemanticTokensLegend = Object.freeze({
+	tokenTypes: Object.freeze(['keyword', 'variable', 'selfKeyword']),
+	tokenModifiers: Object.freeze(['declaration', 'readonly']),
+})
+
+/** Names the capabilities of a scripted server that offers full-document semantic tokens. */
+export const LSP_TOKEN_CAPABILITIES: LSPServerCapabilities = Object.freeze({
+	textDocumentSync: 1,
+	semanticTokensProvider: Object.freeze({ legend: LSP_TOKEN_LEGEND, full: true }),
+})
+
+/** Answers each document open with an empty publication, so an `open` call settles at once. */
+export function answerFixtureOpen(peer: LSPFixtureTransport, message: JSONRPCMessage): void {
+	if (!('method' in message) || message.method !== LSP_METHODS.open) return
+	const document = message.params?.textDocument
+	if (typeof document !== 'object' || document === null || !('uri' in document)) return
+	peer.receive({
+		jsonrpc: '2.0',
+		method: LSP_METHODS.publish,
+		params: { uri: document.uri, diagnostics: [] },
+	})
 }
 
 /** Creates the inert transport used by the client factory proof. */

@@ -1,5 +1,6 @@
 import type { JSONRPCMessage } from '@orkestrel/jsonrpc'
-import { encodeLSPMessage, LSP_METHODS } from '@src/core'
+import { encodeLSPMessage, LSP_METHODS, LSP_TOKEN_TYPES } from '@src/core'
+import { isRecord } from '@orkestrel/contract'
 import { createScratch, destroyScratch } from '@orkestrel/test/server'
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
@@ -9,7 +10,9 @@ import { describe, expect, it } from 'vitest'
 import {
 	collectLSPClientTransitionCases,
 	collectPeerMessages,
+	collectStructureFamily,
 	CONFORMANCE_MODEL,
+	createEnumerationRow,
 	createHolderOptions,
 	createLSPClientScenarioContext,
 	createMethodRow,
@@ -17,17 +20,20 @@ import {
 	createOxlintOptions,
 	createPeerOptions,
 	createStructureRow,
+	createTypeScriptOptions,
 	createValueRow,
 	formatConformanceDrift,
 	formatConformanceValue,
 	isInstalledDiagnostic,
 	isSyntaxNode,
+	LSP_TOKEN_SUBJECTS,
 	META_MODEL_DIGEST,
 	META_MODEL_PATH,
 	PACKAGE_ROOT,
 	readConformanceDrift,
 	readDeclaredDependency,
 	readEnumeration,
+	readEnumerationValues,
 	readFileDigest,
 	readForbiddenDependency,
 	readForbiddenImport,
@@ -35,6 +41,8 @@ import {
 	readForbiddenSource,
 	readLockVersion,
 	readLSPPackageName,
+	readLSPTokenAnswer,
+	readLSPTokenCase,
 	readManifestMember,
 	readMetaModel,
 	readMethod,
@@ -47,6 +55,8 @@ import {
 	readProtocolSpecifier,
 	readStructure,
 	runLSPClientTransitionCase,
+	runLSPTokenCase,
+	scanStructureClosure,
 	throwTransportListenerFault,
 	TLA_CASES,
 	TLA_DIRECTORY,
@@ -66,6 +76,7 @@ describe('peer fixture helpers', () => {
 		const peer = createPeerOptions({ stubborn: true, directory: '/tmp', grace: 500 })
 		const holder = createHolderOptions('/tmp/release', 200)
 		const oxlint = createOxlintOptions('/tmp/ws', 300)
+		const typescript = createTypeScriptOptions('/tmp/ts', 400)
 
 		expect(peer.server.command).toContain('--stubborn')
 		expect(peer.server.directory).toBe('/tmp')
@@ -74,6 +85,9 @@ describe('peer fixture helpers', () => {
 		expect(holder.grace).toBe(200)
 		expect(oxlint.server.command).toContain('--lsp')
 		expect(oxlint.server.directory).toBe('/tmp/ws')
+		expect(typescript.server.command.slice(-2)).toEqual(['--lsp', '--stdio'])
+		expect(typescript.server.directory).toBe('/tmp/ts')
+		expect(typescript.grace).toBe(400)
 	})
 
 	it('decodes framed peer messages across chunk boundaries', () => {
@@ -153,6 +167,63 @@ describe('conformance infrastructure', () => {
 			optional: false,
 			base: 'uinteger',
 		})
+	})
+
+	it('drifts when a metaModel enumeration gains, loses, or reorders a value', () => {
+		const row = createEnumerationRow('LSP_TOKEN_TYPES', LSP_TOKEN_TYPES, 'SemanticTokenTypes')
+		expect(row.local).toStrictEqual(row.model)
+		expect(readEnumerationValues(CONFORMANCE_MODEL, 'Missing')).toStrictEqual([])
+
+		const values = row.model.map((value) => ({ name: value, value }))
+		for (const planted of [
+			[...values, { name: 'planted', value: 'planted' }],
+			values.slice(1),
+			values.toReversed(),
+		]) {
+			const model = {
+				...CONFORMANCE_MODEL,
+				enumerations: CONFORMANCE_MODEL.enumerations.map((entry) =>
+					isRecord(entry) && entry.name === 'SemanticTokenTypes'
+						? { ...entry, values: planted }
+						: entry,
+				),
+			}
+			expect(readEnumerationValues(model, 'SemanticTokenTypes')).not.toStrictEqual([
+				...LSP_TOKEN_TYPES,
+			])
+		}
+	})
+
+	it('reports an unrecorded, doubly recorded, or undeclared structure member', () => {
+		expect(scanStructureClosure(CONFORMANCE_MODEL, 'Position', ['line', 'character'], [])).toEqual(
+			[],
+		)
+		expect(scanStructureClosure(CONFORMANCE_MODEL, 'Position', ['line'], [])).toEqual([
+			'Position.character is neither spoken nor recorded as omitted',
+		])
+		expect(
+			scanStructureClosure(
+				CONFORMANCE_MODEL,
+				'Position',
+				['line', 'character'],
+				['line', 'column'],
+			),
+		).toEqual([
+			'Position.line is both spoken and recorded as omitted',
+			'Position.column is recorded as omitted and undeclared',
+		])
+	})
+
+	it('collects a structure with every structure it extends or mixes in', () => {
+		expect(
+			collectStructureFamily(CONFORMANCE_MODEL, ['SemanticTokensRegistrationOptions']),
+		).toEqual([
+			'SemanticTokensRegistrationOptions',
+			'TextDocumentRegistrationOptions',
+			'SemanticTokensOptions',
+			'StaticRegistrationOptions',
+			'WorkDoneProgressOptions',
+		])
 	})
 
 	it('reads workspace manifest, dependencies, lockfile version, and package name', () => {
@@ -274,6 +345,45 @@ describe('matrix verification helpers', () => {
 	it('collects all 40 LSPClient transition cases', async () => {
 		const cases = await collectLSPClientTransitionCases()
 		expect(cases).toHaveLength(40)
+	})
+
+	it('records what one token data class decodes to', () => {
+		expect(readLSPTokenCase({ name: 'planted', data: [2, 3, 4, 1, 2] })).toEqual({
+			label: 'planted',
+			subject: { data: 'planted' },
+			observed: {
+				decoded: 'tokens',
+				refusal: 'none',
+				span: '2:3 to 2:7',
+				named: 'variable readonly',
+			},
+		})
+		expect(readLSPTokenCase({ name: 'planted', data: [2] }).observed).toEqual({
+			decoded: 'protocol',
+			refusal: 'length',
+		})
+	})
+
+	it('records the answer and the wire traffic of one token request', async () => {
+		expect(new Set(LSP_TOKEN_SUBJECTS.map((subject) => JSON.stringify(subject))).size).toBe(
+			LSP_TOKEN_SUBJECTS.length,
+		)
+		const subject = {
+			phase: 'ready',
+			document: 'open',
+			provider: 'full',
+			signal: 'live',
+			result: 'release',
+		} as const
+		await expect(runLSPTokenCase(subject)).resolves.toEqual({
+			label: 'ready/open/full/live/release',
+			subject,
+			observed: { answer: 'closed', wire: 'cancel' },
+		})
+		await expect(readLSPTokenAnswer(Promise.resolve([]))).resolves.toBe('empty')
+		await expect(readLSPTokenAnswer(Promise.reject(new Error('planted')))).rejects.toThrow(
+			'planted',
+		)
 	})
 
 	it('creates a scenario context for StateScenario execution', async () => {

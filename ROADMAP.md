@@ -129,6 +129,15 @@ folder prunes by naming that path in a `git show` against the commit.
   tarball recorded in `.orkestrel/campaign/tarball-swap.md`, restored to the registry
   release at publish. The POSIX half of the corrected process-group sentence is read from
   the installed source, and a POSIX host run is the outstanding reading.
+- **Semantic tokens and the honest advertisement**: `tokens` requests the semantic tokens
+  of an open document, and `readLSPTokens` decodes the relative integers against the
+  server's legend. `LSP_CAPABILITIES` names both token vocabularies and the diagnostic
+  members the guards already carried; a TypeScript 7.1.2 server read on 2026-12-26 returned
+  an empty legend and withheld the `Deprecated` tag before that change, and returns both
+  after it. A document close rejects and cancels the pulled diagnostics wait it orphans, as
+  the `close` contract already stated. The conformance suite reads every protocol list whole
+  and records why each omitted member of a touched structure is left out, and two matrices
+  rule on every decoder input class and every token request state.
 
 ## Next
 

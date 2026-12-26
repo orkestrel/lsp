@@ -1,5 +1,6 @@
-// Traces: src/core/LSPClient.ts:133-387
-// Traces: src/core/LSPClient.ts:602-681
+// Traces: src/core/LSPClient.ts:140-439
+// Traces: src/core/LSPClient.ts:501-538
+// Traces: src/core/LSPClient.ts:646-733
 interface LSPClientLifecycleState {
 	phase: 'idle' | 'starting' | 'ready' | 'closed' | 'destroyed'
 	gen: 'none' | 'first' | 'second'
@@ -9,8 +10,10 @@ interface LSPClientLifecycleState {
 	pending: boolean
 	sessionGen: 'none' | 'first' | 'second'
 	closingGen: 'none' | 'first' | 'second'
+	tokensGen: 'none' | 'first' | 'second'
 	lastInit: 'none' | 'owned' | 'superseded'
 	lastClose: 'none' | 'owned' | 'stale'
+	lastTokens: 'none' | 'owned' | 'stale'
 }
 
 const state: LSPClientLifecycleState = {
@@ -22,8 +25,10 @@ const state: LSPClientLifecycleState = {
 	pending: false,
 	sessionGen: 'none',
 	closingGen: 'none',
+	tokensGen: 'none',
 	lastInit: 'none',
 	lastClose: 'none',
+	lastTokens: 'none',
 }
 
 export function start(): void {
@@ -71,11 +76,23 @@ export function resolveStart(target: 'first' | 'second'): void {
 	state.phase = 'ready'
 }
 
+export function requestTokens(): void {
+	if (state.phase !== 'ready' || state.tokensGen !== 'none') return
+	state.tokensGen = state.sessionGen
+}
+
+export function respondTokens(target: 'first' | 'second'): void {
+	if (state.tokensGen !== target) return
+	state.lastTokens = target === state.sessionGen ? 'owned' : 'stale'
+	state.tokensGen = 'none'
+}
+
 export function transportExit(): void {
 	if (state.phase === 'destroyed' || state.phase === 'closed') return
 	state.phase = 'closed'
 	state.transportOpen = false
 	state.pending = false
+	state.tokensGen = 'none'
 	state.sessionGen = 'none'
 }
 
@@ -92,6 +109,7 @@ export function finishClose(): void {
 	}
 	state.lastClose = state.closingGen === state.sessionGen ? 'owned' : 'stale'
 	state.closingGen = 'none'
+	state.tokensGen = 'none'
 	state.sessionGen = 'none'
 }
 
@@ -100,6 +118,7 @@ export function destroy(): void {
 	state.phase = 'destroyed'
 	state.transportOpen = false
 	state.pending = false
+	state.tokensGen = 'none'
 	state.sessionGen = 'none'
 }
 
@@ -117,4 +136,18 @@ export function noInitializeAfterSuperseded(): boolean {
 
 export function noPendingAfterDestroy(): boolean {
 	return state.phase !== 'destroyed' || !state.pending
+}
+
+export function noTokensAfterRelease(): boolean {
+	return (
+		state.phase !== 'ready' || state.tokensGen === 'none' || state.tokensGen === state.sessionGen
+	)
+}
+
+export function noTokensAfterRetire(): boolean {
+	return state.phase === 'ready' || state.tokensGen === 'none'
+}
+
+export function noStaleResponseSettlesTokens(): boolean {
+	return state.lastTokens !== 'stale'
 }

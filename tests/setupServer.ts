@@ -4,15 +4,22 @@ import type { LSPDiagnosticSeverity, LSPDiagnosticTag, LSPTextDocumentSyncKind }
 import type { Diagnostic as InstalledDiagnostic } from 'vscode-languageserver-protocol'
 import {
 	LSP_CONTENT_MODIFIED,
+	LSP_DIAGNOSTIC_SEVERITIES,
+	LSP_DIAGNOSTIC_TAGS,
 	LSP_ENCODINGS,
 	LSP_METHODS,
 	LSP_REQUEST_CANCELLED,
 	LSP_REQUEST_FAILED,
 	LSP_SERVER_CANCELLED,
+	LSP_SYNC_KINDS,
+	LSP_TOKEN_MODIFIERS,
+	LSP_TOKEN_TYPES,
 	isLSPCodeDescription,
 	isLSPDiagnostic,
 	isLSPDiagnosticOptions,
 	isLSPDiagnosticRelated,
+	isLSPDiagnosticSeverity,
+	isLSPDiagnosticTag,
 	isLSPDocumentDiagnosticReport,
 	isLSPIdentity,
 	isLSPInitializeResult,
@@ -20,8 +27,14 @@ import {
 	isLSPPosition,
 	isLSPPublishDiagnosticsParams,
 	isLSPRange,
+	isLSPSemanticTokens,
+	isLSPSemanticTokensLegend,
+	isLSPSemanticTokensOptions,
 	isLSPServerCapabilities,
+	isLSPTextDocumentSyncKind,
 	isLSPTextDocumentSyncOptions,
+	isLSPTokenModifier,
+	isLSPTokenType,
 } from '@src/core'
 import { attempt, isArray, isRecord } from '@orkestrel/contract'
 import {
@@ -56,18 +69,34 @@ import {
 	PositionEncodingKind,
 	PublishDiagnosticsNotification,
 	Range,
+	SemanticTokenModifiers,
+	SemanticTokens,
+	SemanticTokensRequest,
+	SemanticTokenTypes,
 	ShutdownRequest,
 	TextDocumentSyncKind,
 } from 'vscode-languageserver-protocol'
 
 import type { MatrixCase, StateScenario, TLACase } from '@orkestrel/test'
 import type { JSONRPCMessage } from '@orkestrel/jsonrpc'
-import type { LSPClientEventMap, LSPDecodeState, LSPExit } from '@src/core'
+import type {
+	LSPClientEventMap,
+	LSPDecodeState,
+	LSPExit,
+	LSPSemanticTokensOptions,
+	LSPToken,
+} from '@src/core'
 import type { LSPStdioTransportOptions } from '@src/server'
-import { encodeLSPMessage, isLSPError, LSPClient, parseLSPMessages } from '@src/core'
+import { encodeLSPMessage, isLSPError, LSPClient, parseLSPMessages, readLSPTokens } from '@src/core'
 import { isRunning } from '@orkestrel/test/server'
 import { createRecorders, waitForCondition, waitForDelay } from '@orkestrel/test'
-import { LSPFixtureTransport, LSPObservation, WORKSPACE_ROOT } from './setup.js'
+import {
+	answerFixtureOpen,
+	LSP_TOKEN_LEGEND,
+	LSPFixtureTransport,
+	LSPObservation,
+	WORKSPACE_ROOT,
+} from './setup.js'
 import { fileURLToPath } from 'node:url'
 
 /** Bounds fixture-peer waits on a contended host. */
@@ -143,6 +172,44 @@ export const OXLINT_FILES: Readonly<Record<string, string>> = Object.freeze({
 	'.oxlintrc.json': `${JSON.stringify({ rules: { 'no-debugger': 'error' } }, null, '\t')}\n`,
 	'main.js': OXLINT_DOCUMENT,
 })
+
+/** Names the TypeScript entry the live token receipt drives in its language-server mode. */
+export const TYPESCRIPT_ENTRY = fileURLToPath(
+	new URL('node_modules/typescript/bin/tsc', WORKSPACE_ROOT),
+)
+
+/** Names the document the TypeScript receipt opens, carrying one deprecated call. */
+export const TYPESCRIPT_DOCUMENT = [
+	'/** @deprecated */',
+	'function legacy(value: string): number {',
+	'\treturn value.length',
+	'}',
+	"export const total = legacy('é')",
+	'',
+].join('\n')
+
+/** Names the workspace the TypeScript receipt opens, holding one project over one file. */
+export const TYPESCRIPT_FILES: Readonly<Record<string, string>> = Object.freeze({
+	'tsconfig.json': `${JSON.stringify({ compilerOptions: { types: [] }, files: ['main.ts'] }, null, '\t')}\n`,
+	'main.ts': TYPESCRIPT_DOCUMENT,
+})
+
+/**
+ * Builds transport options that spawn TypeScript's language server over the given workspace.
+ *
+ * @param directory - The workspace directory the language server reads.
+ * @param grace - The cooperative termination window in milliseconds.
+ * @returns Stdio transport options naming TypeScript's language-server mode as the child command.
+ */
+export function createTypeScriptOptions(
+	directory: string,
+	grace: number,
+): LSPStdioTransportOptions {
+	return {
+		server: { command: [process.execPath, TYPESCRIPT_ENTRY, '--lsp', '--stdio'], directory },
+		grace,
+	}
+}
 
 /**
  * Builds transport options that spawn the fixture peer through the current Node executable.
@@ -334,6 +401,21 @@ export interface ConformanceValueRow {
 	readonly local: string | number
 	readonly model: string | number | undefined
 	readonly installed: string | number | undefined
+}
+
+/** Describes one local closed list and the metaModel enumeration it mirrors in full. */
+export interface ConformanceEnumerationRow {
+	readonly symbol: string
+	readonly enumeration: string
+	readonly local: ReadonlyArray<string | number>
+	readonly model: ReadonlyArray<string | number>
+}
+
+/** Describes the members of one touched metaModel structure this package leaves out, and why. */
+export interface ConformanceOmissionRow {
+	readonly structure: string
+	readonly members: readonly string[]
+	readonly reason: string
 }
 
 /** Describes one projected local structure member and its metaModel declaration. */
@@ -550,6 +632,83 @@ export function readEnumeration(
 		}
 	}
 	return undefined
+}
+
+/**
+ * Reads every member value of one metaModel enumeration in declaration order.
+ *
+ * @param model - The parsed metaModel to search.
+ * @param enumeration - The declared enumeration name.
+ * @returns The declared values, empty when the metaModel omits the enumeration.
+ */
+export function readEnumerationValues(
+	model: ConformanceMetaModel,
+	enumeration: string,
+): ReadonlyArray<string | number> {
+	const entry = model.enumerations.find(
+		(candidate) => isRecord(candidate) && candidate.name === enumeration,
+	)
+	if (!isRecord(entry) || !isArray(entry.values)) return []
+	return entry.values.flatMap((member) =>
+		isRecord(member) && (typeof member.value === 'string' || typeof member.value === 'number')
+			? [member.value]
+			: [],
+	)
+}
+
+/**
+ * Collects the named structures together with every structure they extend or mix in.
+ *
+ * @param model - The parsed metaModel to search.
+ * @param names - The structure names the walk starts from.
+ * @returns Each reached structure name once, in walk order.
+ */
+export function collectStructureFamily(
+	model: ConformanceMetaModel,
+	names: readonly string[],
+): readonly string[] {
+	const reached = new Set(names)
+	for (const name of reached) {
+		const entry = model.structures.find(
+			(candidate) => isRecord(candidate) && candidate.name === name,
+		)
+		if (!isRecord(entry)) continue
+		for (const parent of [entry.extends ?? [], entry.mixins ?? []].flat()) {
+			if (isRecord(parent) && typeof parent.name === 'string') reached.add(parent.name)
+		}
+	}
+	return [...reached]
+}
+
+/**
+ * Scans one touched structure for members the package neither speaks nor records as left out.
+ *
+ * @param model - The parsed metaModel to search.
+ * @param structure - The declaring structure's name.
+ * @param spoken - The members the structure rows cover.
+ * @param omitted - The members the omission rows record.
+ * @returns One finding for each unaccounted, doubly recorded, or undeclared member.
+ */
+export function scanStructureClosure(
+	model: ConformanceMetaModel,
+	structure: string,
+	spoken: readonly string[],
+	omitted: readonly string[],
+): readonly string[] {
+	const declared = (readStructure(model, structure)?.properties ?? []).flatMap((property) =>
+		isRecord(property) && typeof property.name === 'string' ? [property.name] : [],
+	)
+	return [
+		...declared
+			.filter((member) => !spoken.includes(member) && !omitted.includes(member))
+			.map((member) => `${structure}.${member} is neither spoken nor recorded as omitted`),
+		...spoken
+			.filter((member) => omitted.includes(member))
+			.map((member) => `${structure}.${member} is both spoken and recorded as omitted`),
+		...omitted
+			.filter((member) => !declared.includes(member))
+			.map((member) => `${structure}.${member} is recorded as omitted and undeclared`),
+	]
 }
 
 /**
@@ -872,6 +1031,27 @@ export function createValueRow(
 }
 
 /**
+ * Builds one enumeration row holding both lists whole.
+ *
+ * @param symbol - The local symbol the row's case titles name.
+ * @param local - The list this package declares.
+ * @param enumeration - The metaModel enumeration the list mirrors.
+ * @returns The row the enumeration suites register.
+ */
+export function createEnumerationRow(
+	symbol: string,
+	local: ReadonlyArray<string | number>,
+	enumeration: string,
+): ConformanceEnumerationRow {
+	return {
+		symbol,
+		enumeration,
+		local,
+		model: readEnumerationValues(CONFORMANCE_MODEL, enumeration),
+	}
+}
+
+/**
  * Builds one projected structure-member row.
  *
  * @param symbol - The local symbol the row's case titles name.
@@ -956,6 +1136,13 @@ export const CONFORMANCE_METHODS: readonly ConformanceMethodRow[] = [
 		'textDocument/publishDiagnostics',
 		'serverToClient',
 		PublishDiagnosticsNotification.method,
+	),
+	createMethodRow(
+		'LSP_METHODS.tokens',
+		LSP_METHODS.tokens,
+		'textDocument/semanticTokens/full',
+		'clientToServer',
+		SemanticTokensRequest.method,
 	),
 ]
 
@@ -1112,6 +1299,38 @@ export const CONFORMANCE_VALUES: readonly ConformanceValueRow[] = [
 		'Deprecated',
 		DiagnosticTag.Deprecated,
 	),
+	...LSP_TOKEN_TYPES.map((type) =>
+		createValueRow(
+			`LSP_TOKEN_TYPES.${type}`,
+			type,
+			'SemanticTokenTypes',
+			type,
+			SemanticTokenTypes[type],
+		),
+	),
+	...LSP_TOKEN_MODIFIERS.map((modifier) =>
+		createValueRow(
+			`LSP_TOKEN_MODIFIERS.${modifier}`,
+			modifier,
+			'SemanticTokenModifiers',
+			modifier,
+			SemanticTokenModifiers[modifier],
+		),
+	),
+]
+
+/** Covers every protocol list the package declares whole, so an added or removed value drifts. */
+export const CONFORMANCE_ENUMERATIONS: readonly ConformanceEnumerationRow[] = [
+	createEnumerationRow('LSP_ENCODINGS', LSP_ENCODINGS, 'PositionEncodingKind'),
+	createEnumerationRow(
+		'LSP_DIAGNOSTIC_SEVERITIES',
+		LSP_DIAGNOSTIC_SEVERITIES,
+		'DiagnosticSeverity',
+	),
+	createEnumerationRow('LSP_DIAGNOSTIC_TAGS', LSP_DIAGNOSTIC_TAGS, 'DiagnosticTag'),
+	createEnumerationRow('LSP_SYNC_KINDS', LSP_SYNC_KINDS, 'TextDocumentSyncKind'),
+	createEnumerationRow('LSP_TOKEN_TYPES', LSP_TOKEN_TYPES, 'SemanticTokenTypes'),
+	createEnumerationRow('LSP_TOKEN_MODIFIERS', LSP_TOKEN_MODIFIERS, 'SemanticTokenModifiers'),
 ]
 
 /** Covers every projected local member of the wire structures the client produces or consumes. */
@@ -1156,6 +1375,115 @@ export const CONFORMANCE_STRUCTURES: readonly ConformanceStructureRow[] = [
 		'diagnostic',
 		true,
 	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.publishDiagnostics.relatedInformation',
+		'DiagnosticsCapabilities',
+		'relatedInformation',
+		true,
+		'boolean',
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.publishDiagnostics.tagSupport',
+		'DiagnosticsCapabilities',
+		'tagSupport',
+		true,
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.publishDiagnostics.tagSupport.valueSet',
+		'ClientDiagnosticsTagOptions',
+		'valueSet',
+		false,
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.publishDiagnostics.codeDescriptionSupport',
+		'DiagnosticsCapabilities',
+		'codeDescriptionSupport',
+		true,
+		'boolean',
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.diagnostic.relatedInformation',
+		'DiagnosticsCapabilities',
+		'relatedInformation',
+		true,
+		'boolean',
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.diagnostic.tagSupport',
+		'DiagnosticsCapabilities',
+		'tagSupport',
+		true,
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.diagnostic.tagSupport.valueSet',
+		'ClientDiagnosticsTagOptions',
+		'valueSet',
+		false,
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.diagnostic.codeDescriptionSupport',
+		'DiagnosticsCapabilities',
+		'codeDescriptionSupport',
+		true,
+		'boolean',
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.semanticTokens',
+		'TextDocumentClientCapabilities',
+		'semanticTokens',
+		true,
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.semanticTokens.requests',
+		'SemanticTokensClientCapabilities',
+		'requests',
+		false,
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.semanticTokens.requests.full',
+		'ClientSemanticTokensRequestOptions',
+		'full',
+		true,
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.semanticTokens.requests.full.delta',
+		'ClientSemanticTokensRequestFullDelta',
+		'delta',
+		true,
+		'boolean',
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.semanticTokens.tokenTypes',
+		'SemanticTokensClientCapabilities',
+		'tokenTypes',
+		false,
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.semanticTokens.tokenModifiers',
+		'SemanticTokensClientCapabilities',
+		'tokenModifiers',
+		false,
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.semanticTokens.formats',
+		'SemanticTokensClientCapabilities',
+		'formats',
+		false,
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.semanticTokens.overlappingTokenSupport',
+		'SemanticTokensClientCapabilities',
+		'overlappingTokenSupport',
+		true,
+		'boolean',
+	),
+	createStructureRow(
+		'LSPClientCapabilities.textDocument.semanticTokens.multilineTokenSupport',
+		'SemanticTokensClientCapabilities',
+		'multilineTokenSupport',
+		true,
+		'boolean',
+	),
 	createStructureRow('LSPInitializeResult.capabilities', 'InitializeResult', 'capabilities', false),
 	createStructureRow('LSPInitializeResult.serverInfo', 'InitializeResult', 'serverInfo', true),
 	createStructureRow('LSPIdentity.name (client)', 'ClientInfo', 'name', false, 'string'),
@@ -1180,6 +1508,42 @@ export const CONFORMANCE_STRUCTURES: readonly ConformanceStructureRow[] = [
 		'diagnosticProvider',
 		true,
 	),
+	createStructureRow(
+		'LSPServerCapabilities.semanticTokensProvider',
+		'ServerCapabilities',
+		'semanticTokensProvider',
+		true,
+	),
+	createStructureRow('LSPSemanticTokensOptions.legend', 'SemanticTokensOptions', 'legend', false),
+	createStructureRow('LSPSemanticTokensOptions.range', 'SemanticTokensOptions', 'range', true),
+	createStructureRow('LSPSemanticTokensOptions.full', 'SemanticTokensOptions', 'full', true),
+	createStructureRow(
+		'LSPSemanticTokensOptions.full.delta',
+		'SemanticTokensFullDelta',
+		'delta',
+		true,
+		'boolean',
+	),
+	createStructureRow(
+		'LSPSemanticTokensLegend.tokenTypes',
+		'SemanticTokensLegend',
+		'tokenTypes',
+		false,
+	),
+	createStructureRow(
+		'LSPSemanticTokensLegend.tokenModifiers',
+		'SemanticTokensLegend',
+		'tokenModifiers',
+		false,
+	),
+	createStructureRow(
+		'LSP_METHODS.tokens.params.textDocument',
+		'SemanticTokensParams',
+		'textDocument',
+		false,
+	),
+	createStructureRow('LSPSemanticTokens.resultId', 'SemanticTokens', 'resultId', true, 'string'),
+	createStructureRow('LSPSemanticTokens.data', 'SemanticTokens', 'data', false),
 	createStructureRow(
 		'LSPTextDocumentSyncOptions.openClose',
 		'TextDocumentSyncOptions',
@@ -1346,6 +1710,178 @@ export const CONFORMANCE_STRUCTURES: readonly ConformanceStructureRow[] = [
 	createStructureRow('LSPTextDocumentItem.text', 'TextDocumentItem', 'text', false, 'string'),
 ]
 
+/** Records every member of a touched metaModel structure that the package leaves out, and why. */
+export const CONFORMANCE_OMISSIONS: readonly ConformanceOmissionRow[] = [
+	{
+		structure: '_InitializeParams',
+		members: ['locale', 'rootPath', 'initializationOptions', 'trace'],
+		reason: 'no client option carries it, and rootPath is deprecated for rootUri',
+	},
+	{
+		structure: 'InitializeParams',
+		members: [],
+		reason: 'declares no member of its own',
+	},
+	{
+		structure: 'WorkspaceFoldersInitializeParams',
+		members: ['workspaceFolders'],
+		reason: 'the client names one workspace through rootUri',
+	},
+	{
+		structure: 'ClientCapabilities',
+		members: ['workspace', 'notebookDocument', 'window', 'experimental'],
+		reason: 'the client implements none of these features',
+	},
+	{
+		structure: 'GeneralClientCapabilities',
+		members: ['staleRequestSupport', 'regularExpressions', 'markdown'],
+		reason: 'the client retries no stale request and renders no pattern or markup',
+	},
+	{
+		structure: 'TextDocumentClientCapabilities',
+		members: [
+			'filters',
+			'completion',
+			'hover',
+			'signatureHelp',
+			'declaration',
+			'definition',
+			'typeDefinition',
+			'implementation',
+			'references',
+			'documentHighlight',
+			'documentSymbol',
+			'codeAction',
+			'codeLens',
+			'documentLink',
+			'colorProvider',
+			'formatting',
+			'rangeFormatting',
+			'onTypeFormatting',
+			'rename',
+			'foldingRange',
+			'selectionRange',
+			'callHierarchy',
+			'linkedEditingRange',
+			'moniker',
+			'typeHierarchy',
+			'inlineValue',
+			'inlayHint',
+			'inlineCompletion',
+		],
+		reason: 'the client sends no request for the feature',
+	},
+	{
+		structure: 'TextDocumentSyncClientCapabilities',
+		members: ['dynamicRegistration', 'willSave', 'willSaveWaitUntil', 'didSave'],
+		reason: 'the client answers no registration and sends no save message',
+	},
+	{
+		structure: 'DiagnosticsCapabilities',
+		members: ['dataSupport'],
+		reason: 'the member promises data back in a code action request the client never sends',
+	},
+	{
+		structure: 'PublishDiagnosticsClientCapabilities',
+		members: ['versionSupport'],
+		reason: 'the client carries a published version and interprets none',
+	},
+	{
+		structure: 'DiagnosticClientCapabilities',
+		members: ['dynamicRegistration', 'relatedDocumentSupport', 'markupMessageSupport'],
+		reason:
+			'the client answers no registration, reads no related report, and admits string messages',
+	},
+	{
+		structure: 'SemanticTokensClientCapabilities',
+		members: ['dynamicRegistration', 'serverCancelSupport', 'augmentsSyntaxTokens'],
+		reason: 'the client answers no registration, retries no cancelled request, and colors no text',
+	},
+	{
+		structure: 'ClientSemanticTokensRequestOptions',
+		members: ['range'],
+		reason: 'the client requests whole documents',
+	},
+	{
+		structure: 'ServerCapabilities',
+		members: [
+			'notebookDocumentSync',
+			'completionProvider',
+			'hoverProvider',
+			'signatureHelpProvider',
+			'declarationProvider',
+			'definitionProvider',
+			'typeDefinitionProvider',
+			'implementationProvider',
+			'referencesProvider',
+			'documentHighlightProvider',
+			'documentSymbolProvider',
+			'codeActionProvider',
+			'codeLensProvider',
+			'documentLinkProvider',
+			'colorProvider',
+			'workspaceSymbolProvider',
+			'documentFormattingProvider',
+			'documentRangeFormattingProvider',
+			'documentOnTypeFormattingProvider',
+			'renameProvider',
+			'foldingRangeProvider',
+			'selectionRangeProvider',
+			'executeCommandProvider',
+			'callHierarchyProvider',
+			'linkedEditingRangeProvider',
+			'monikerProvider',
+			'typeHierarchyProvider',
+			'inlineValueProvider',
+			'inlayHintProvider',
+			'inlineCompletionProvider',
+			'workspace',
+			'experimental',
+		],
+		reason: 'the index signature carries it as an unread extension',
+	},
+	{
+		structure: 'TextDocumentSyncOptions',
+		members: ['willSave', 'willSaveWaitUntil', 'save'],
+		reason: 'the client sends no save message',
+	},
+	{
+		structure: 'WorkDoneProgressOptions',
+		members: ['workDoneProgress'],
+		reason: 'the client reports no progress',
+	},
+	{
+		structure: 'WorkDoneProgressParams',
+		members: ['workDoneToken'],
+		reason: 'the client reports no progress',
+	},
+	{
+		structure: 'PartialResultParams',
+		members: ['partialResultToken'],
+		reason: 'the client reads whole results',
+	},
+	{
+		structure: 'RelatedFullDocumentDiagnosticReport',
+		members: ['relatedDocuments'],
+		reason: 'the client reads one document and advertises no relatedDocumentSupport',
+	},
+	{
+		structure: 'RelatedUnchangedDocumentDiagnosticReport',
+		members: ['relatedDocuments'],
+		reason: 'the client reads one document and advertises no relatedDocumentSupport',
+	},
+	{
+		structure: 'InitializeError',
+		members: ['retry'],
+		reason: 'a refused initialize carries it untyped under the error context value',
+	},
+	{
+		structure: 'DiagnosticServerCancellationData',
+		members: ['retriggerRequest'],
+		reason: 'a cancelled pull carries it untyped under the error context value',
+	},
+]
+
 /** Provides authority-shaped values for local and installed guard parity. */
 export const CONFORMANCE_GUARDS: readonly ConformanceGuardRow[] = [
 	{
@@ -1433,6 +1969,59 @@ export const CONFORMANCE_GUARDS: readonly ConformanceGuardRow[] = [
 		value: { openClose: true, change: TextDocumentSyncKind.Incremental },
 		local: isLSPTextDocumentSyncOptions,
 		installed: undefined,
+	},
+	{
+		symbol: 'isLSPTextDocumentSyncKind',
+		value: TextDocumentSyncKind.Incremental,
+		local: isLSPTextDocumentSyncKind,
+		installed: undefined,
+	},
+	{
+		symbol: 'isLSPDiagnosticSeverity',
+		value: DiagnosticSeverity.Hint,
+		local: isLSPDiagnosticSeverity,
+		installed: undefined,
+	},
+	{
+		symbol: 'isLSPDiagnosticTag',
+		value: DiagnosticTag.Deprecated,
+		local: isLSPDiagnosticTag,
+		installed: undefined,
+	},
+	{
+		symbol: 'isLSPTokenType',
+		value: SemanticTokenTypes.label,
+		local: isLSPTokenType,
+		installed: undefined,
+	},
+	{
+		symbol: 'isLSPTokenModifier',
+		value: SemanticTokenModifiers.defaultLibrary,
+		local: isLSPTokenModifier,
+		installed: undefined,
+	},
+	{
+		symbol: 'isLSPSemanticTokensLegend',
+		value: { tokenTypes: [SemanticTokenTypes.label], tokenModifiers: ['mutable'] },
+		local: isLSPSemanticTokensLegend,
+		installed: undefined,
+	},
+	{
+		symbol: 'isLSPSemanticTokensOptions',
+		value: {
+			workDoneProgress: false,
+			legend: { tokenTypes: ['keyword'], tokenModifiers: [] },
+			range: {},
+			full: { delta: true },
+		},
+		local: isLSPSemanticTokensOptions,
+		installed: undefined,
+	},
+	{
+		symbol: 'isLSPSemanticTokens',
+		value: { resultId: 'result', data: [0, 0, 5, 0, 0] },
+		local: isLSPSemanticTokens,
+		installed: SemanticTokens.is,
 	},
 	{
 		symbol: 'isLSPDiagnosticOptions',
@@ -2146,6 +2735,261 @@ export const LSP_CLIENT_SCENARIOS: ReadonlyArray<
 	},
 ])
 
+/** Describes one class of encoded token data the decoder matrix rules on. */
+export interface LSPTokenInput {
+	readonly name: string
+	readonly data: readonly number[]
+	readonly modifiers?: readonly string[]
+}
+
+/** Holds one representative of every token data class the decoder matrix names. */
+export const LSP_TOKEN_INPUTS: readonly LSPTokenInput[] = Object.freeze([
+	{ name: 'empty', data: [] },
+	{ name: 'truncated', data: [0, 0, 5, 0] },
+	{ name: 'overrun', data: [0, 0, 5, 0, 0, 0] },
+	{ name: 'negative', data: [0, 0, 5, 0, 0, 0, -1, 5, 0, 0] },
+	{ name: 'fractional', data: [0, 0.5, 5, 0, 0] },
+	{ name: 'infinite', data: [0, 0, Infinity, 0, 0] },
+	{ name: 'sparse', data: new Array<number>(5) },
+	{ name: 'unsafe', data: [0, 1, Number.MAX_SAFE_INTEGER, 0, 0] },
+	{ name: 'typeLast', data: [0, 0, 4, 2, 0] },
+	{ name: 'typeOutside', data: [0, 0, 5, 3, 0] },
+	{ name: 'modifierNone', data: [0, 0, 5, 0, 0] },
+	{ name: 'modifierAll', data: [0, 0, 5, 1, 3] },
+	{ name: 'modifierOutside', data: [0, 0, 5, 1, 4] },
+	{ name: 'signOutside', data: [0, 0, 5, 1, 2 ** 31] },
+	{
+		name: 'signInside',
+		data: [0, 0, 5, 1, 2 ** 31],
+		modifiers: Array.from({ length: 32 }, (_, bit) => `bit${bit}`),
+	},
+	{ name: 'zeroLength', data: [0, 3, 0, 0, 0] },
+	{ name: 'sameLine', data: [0, 4, 3, 0, 0, 0, 6, 2, 1, 0] },
+	{ name: 'lineStep', data: [0, 4, 3, 0, 0, 2, 6, 2, 1, 0] },
+	{ name: 'overlap', data: [0, 4, 9, 0, 0, 0, 1, 2, 1, 0] },
+])
+
+/** Maps each decoder refusal message to the name the decoder matrix gives it. */
+export const LSP_TOKEN_REFUSALS: Readonly<Record<string, string>> = Object.freeze({
+	'The LSP token data does not divide into five-integer tokens': 'length',
+	'The LSP token data must contain non-negative integers': 'integer',
+	'The LSP token position exceeds the safe integer range': 'position',
+	'The LSP token type is outside the legend': 'type',
+	'The LSP token modifiers are outside the legend': 'modifier',
+})
+
+/** Decodes one real token data class and records what the decoder matrix rules on. */
+export function readLSPTokenCase(input: LSPTokenInput): MatrixCase {
+	const subject = { data: input.name }
+	const decoded = attempt(() =>
+		readLSPTokens(input.data, {
+			tokenTypes: LSP_TOKEN_LEGEND.tokenTypes,
+			tokenModifiers: input.modifiers ?? LSP_TOKEN_LEGEND.tokenModifiers,
+		}),
+	)
+	if (!decoded.success) {
+		const error = decoded.error
+		if (!isLSPError(error)) throw error
+		return {
+			label: input.name,
+			subject,
+			observed: {
+				decoded: error.code,
+				refusal: LSP_TOKEN_REFUSALS[error.message] ?? error.message,
+			},
+		}
+	}
+	const last = decoded.value.at(-1)
+	if (last === undefined)
+		return { label: input.name, subject, observed: { decoded: 'empty', refusal: 'none' } }
+	const { start, end } = last.range
+	return {
+		label: input.name,
+		subject,
+		observed: {
+			decoded: 'tokens',
+			refusal: 'none',
+			span: `${start.line}:${start.character} to ${end.line}:${end.character}`,
+			named: [last.type, ...last.modifiers].join(' '),
+		},
+	}
+}
+
+/** Lists the client phases a token request can meet. */
+export const LSP_TOKEN_PHASES = Object.freeze([
+	'idle',
+	'starting',
+	'ready',
+	'closed',
+	'destroyed',
+] as const)
+
+/** Lists whether the requested URI was opened by the client. */
+export const LSP_TOKEN_DOCUMENTS = Object.freeze(['open', 'missing'] as const)
+
+/** Maps each provider form a server can report to the `full` member it carries. */
+export const LSP_TOKEN_PROVIDERS: Readonly<Record<string, LSPSemanticTokensOptions | undefined>> =
+	Object.freeze({
+		absent: undefined,
+		unstated: { legend: LSP_TOKEN_LEGEND, range: true },
+		disabled: { legend: LSP_TOKEN_LEGEND, full: false },
+		full: { legend: LSP_TOKEN_LEGEND, full: true },
+		delta: { legend: LSP_TOKEN_LEGEND, full: { delta: true } },
+	})
+
+/** Lists when the call's signal aborts. */
+export const LSP_TOKEN_SIGNALS = Object.freeze(['live', 'aborted', 'aborting'] as const)
+
+/** Lists what the peer or the caller makes of a token request after it is written. */
+export const LSP_TOKEN_SETTLEMENTS = Object.freeze([
+	'tokens',
+	'null',
+	'malformed',
+	'undecodable',
+	'error',
+	'unwritten',
+	'release',
+	'destroy',
+	'exit',
+] as const)
+
+/** Names what settles a token request in the request matrix. */
+export type LSPTokenSettlement = (typeof LSP_TOKEN_SETTLEMENTS)[number]
+
+/** Names one combination of the request matrix axes. */
+export interface LSPTokenSubject {
+	readonly phase: (typeof LSP_TOKEN_PHASES)[number]
+	readonly document: (typeof LSP_TOKEN_DOCUMENTS)[number]
+	readonly provider: string
+	readonly signal: (typeof LSP_TOKEN_SIGNALS)[number]
+	readonly result: LSPTokenSettlement
+}
+
+/** Lists every combination of the request matrix axes. */
+export const LSP_TOKEN_SUBJECTS: readonly LSPTokenSubject[] = LSP_TOKEN_PHASES.flatMap((phase) =>
+	LSP_TOKEN_DOCUMENTS.flatMap((document) =>
+		Object.keys(LSP_TOKEN_PROVIDERS).flatMap((provider) =>
+			LSP_TOKEN_SIGNALS.flatMap((signal) =>
+				LSP_TOKEN_SETTLEMENTS.map((result) => ({ phase, document, provider, signal, result })),
+			),
+		),
+	),
+)
+
+/** Settles one written token request the way the subject names. */
+export async function settleLSPTokenRequest(
+	client: LSPClient,
+	transport: LSPFixtureTransport,
+	uri: string,
+	result: LSPTokenSettlement,
+): Promise<void> {
+	const id = transport.request(LSP_METHODS.tokens)?.id
+	switch (result) {
+		case 'release':
+			await client.close(uri).catch(() => undefined)
+			return
+		case 'destroy':
+			await client.destroy()
+			return
+		case 'exit':
+			transport.exit({ code: 1, signal: null })
+			return
+		case 'unwritten':
+			return
+		case 'error':
+			if (id !== undefined)
+				transport.receive({ jsonrpc: '2.0', id, error: { code: -32803, message: 'Refused' } })
+			return
+		case 'null':
+			if (id !== undefined) transport.receive({ jsonrpc: '2.0', id, result: null })
+			return
+		case 'malformed':
+			if (id !== undefined) transport.receive({ jsonrpc: '2.0', id, result: { data: [-1] } })
+			return
+		case 'undecodable':
+			if (id !== undefined)
+				transport.receive({ jsonrpc: '2.0', id, result: { data: [0, 0, 1, 99, 0] } })
+			return
+		case 'tokens':
+			if (id !== undefined)
+				transport.receive({ jsonrpc: '2.0', id, result: { data: [0, 0, 1, 0, 0] } })
+	}
+}
+
+/** Names a token outcome: the list it resolved with, or the code it rejected with. */
+export function readLSPTokenAnswer(tokens: Promise<readonly LSPToken[]>): Promise<string> {
+	return tokens.then(
+		(value) => (value.length === 0 ? 'empty' : 'tokens'),
+		(error: unknown) => {
+			if (isLSPError(error)) return error.code
+			throw error
+		},
+	)
+}
+
+/** Drives one real `LSPClient` token request and records its answer and its wire traffic. */
+export async function runLSPTokenCase(subject: LSPTokenSubject): Promise<MatrixCase> {
+	const { phase, document, provider, signal, result } = subject
+	const semanticTokensProvider = LSP_TOKEN_PROVIDERS[provider]
+	const transport = new LSPFixtureTransport({
+		capabilities: {
+			textDocumentSync: 1,
+			...(semanticTokensProvider === undefined ? {} : { semanticTokensProvider }),
+		},
+		initialize: phase !== 'starting',
+		handler: answerFixtureOpen,
+		...(result === 'unwritten' ? { send: { method: LSP_METHODS.tokens, fault: 'false' } } : {}),
+	})
+	const client = new LSPClient({ transport, workspace: 'file:///workspace', timeout: 1_000 })
+	const uri = 'file:///workspace/open.ts'
+	const live = new AbortController()
+	const starting = phase === 'idle' ? undefined : client.start()
+	starting?.catch(() => {})
+	if (phase !== 'idle' && phase !== 'starting') {
+		await starting
+		await client.open(
+			{ uri, languageId: 'typescript', version: 1, text: '' },
+			{ signal: live.signal },
+		)
+	}
+	if (phase === 'closed') transport.exit({ code: 1, signal: null })
+	if (phase === 'destroyed') await client.destroy()
+
+	const controller = new AbortController()
+	if (signal === 'aborted') controller.abort('stop')
+	const asked = document === 'open' ? uri : 'file:///workspace/missing.ts'
+	const answer = readLSPTokenAnswer(client.tokens(asked, { signal: controller.signal }))
+	if (signal === 'aborting') controller.abort('stop')
+	await settleLSPTokenRequest(client, transport, uri, result)
+	const observed = {
+		answer: await answer,
+		wire: transport.operations.includes(LSP_METHODS.cancel)
+			? 'cancel'
+			: transport.operations.includes(LSP_METHODS.tokens)
+				? 'request'
+				: 'none',
+	}
+	await client.destroy()
+	await starting?.catch(() => undefined)
+	return { label: Object.values(subject).join('/'), subject: { ...subject }, observed }
+}
+
+/** Runs every combination of the request matrix axes on its own real `LSPClient`. */
+export function collectLSPTokenCases(): Promise<readonly MatrixCase[]> {
+	return Promise.all(LSP_TOKEN_SUBJECTS.map(runLSPTokenCase))
+}
+
+/** Maps domain concepts in the token tables' `why` prose to the columns that must ground them. */
+export const LSP_TOKEN_SPOKEN_RULES: ReadonlyArray<
+	readonly [pattern: RegExp, fields: readonly string[]]
+> = Object.freeze([
+	[/\bsignal\b/iu, ['signal']],
+	[/\bready\b/iu, ['phase']],
+	[/\bprovider\b/iu, ['provider']],
+	[/\bopened\b/iu, ['document']],
+	[/\b(?:modifier|type index|length)\b/iu, ['data', 'result']],
+])
+
 /** Holds the package root directory path anchored from `tests/setupServer.ts`. */
 export const PACKAGE_ROOT: string = fileURLToPath(WORKSPACE_ROOT)
 
@@ -2163,8 +3007,11 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			'noStaleCloseCorruptsNewSession',
 			'noInitializeAfterSuperseded',
 			'noPendingAfterDestroy',
+			'noTokensAfterRelease',
+			'noTokensAfterRetire',
+			'noStaleResponseSettlesTokens',
 		],
-		states: 160,
+		states: 200,
 		controls: [
 			{
 				target: 'noLeakedTransportAfterDestroy',
@@ -2185,6 +3032,21 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 				target: 'noPendingAfterDestroy',
 				from: "\tstate.phase = 'destroyed'\n\tstate.transportOpen = false\n\tstate.pending = false",
 				to: "\tstate.phase = 'destroyed'\n\tstate.transportOpen = false",
+			},
+			{
+				target: 'noTokensAfterRelease',
+				from: "\tstate.closingGen = 'none'\n\tstate.tokensGen = 'none'\n",
+				to: "\tstate.closingGen = 'none'\n",
+			},
+			{
+				target: 'noTokensAfterRetire',
+				from: "\tstate.phase = 'closed'\n\tstate.transportOpen = false\n\tstate.pending = false\n\tstate.tokensGen = 'none'\n",
+				to: "\tstate.phase = 'closed'\n\tstate.transportOpen = false\n\tstate.pending = false\n",
+			},
+			{
+				target: 'noStaleResponseSettlesTokens',
+				from: '\tif (state.tokensGen !== target) return\n',
+				to: '',
 			},
 		],
 	},

@@ -11,6 +11,7 @@ export const LSP_METHODS = Object.freeze({
 	close: 'textDocument/didClose',
 	diagnostic: 'textDocument/diagnostic',
 	publish: 'textDocument/publishDiagnostics',
+	tokens: 'textDocument/semanticTokens/full',
 } as const)
 
 /** Lists the position encodings named by Language Server Protocol 3.18. */
@@ -49,19 +50,93 @@ export const LSP_DIAGNOSTIC_TAGS = Object.freeze([1, 2] as const)
 export const LSP_SYNC_KINDS = Object.freeze([0, 1, 2] as const)
 
 /**
+ * Lists the semantic token types named by Language Server Protocol 3.18, in declaration order.
+ *
+ * @remarks
+ * The protocol leaves this vocabulary open: a server can name its own types in the legend it
+ * reports, so a decoded token carries a string rather than a member of this list.
+ */
+export const LSP_TOKEN_TYPES = Object.freeze([
+	'namespace',
+	'type',
+	'class',
+	'enum',
+	'interface',
+	'struct',
+	'typeParameter',
+	'parameter',
+	'variable',
+	'property',
+	'enumMember',
+	'event',
+	'function',
+	'method',
+	'macro',
+	'keyword',
+	'modifier',
+	'comment',
+	'string',
+	'number',
+	'regexp',
+	'operator',
+	'decorator',
+	'label',
+] as const)
+
+/**
+ * Lists the semantic token modifiers named by Language Server Protocol 3.18, in declaration order.
+ *
+ * @remarks
+ * The protocol leaves this vocabulary open, as it does for {@link LSP_TOKEN_TYPES}.
+ */
+export const LSP_TOKEN_MODIFIERS = Object.freeze([
+	'declaration',
+	'definition',
+	'readonly',
+	'static',
+	'deprecated',
+	'abstract',
+	'async',
+	'modification',
+	'documentation',
+	'defaultLibrary',
+] as const)
+
+/**
  * Describes the capabilities this client advertises in its initialize request.
  *
  * @remarks
  * `general.positionEncodings` is both the advertisement and the acceptance set. The client sends
  * this record as `capabilities` and refuses an initialize result whose `positionEncoding` this
  * record does not list, so the advertised encodings and the accepted ones cannot drift apart.
+ *
+ * A server can withhold whatever this record omits, so each member states one behavior the client
+ * carries. `overlappingTokenSupport` is `true` because {@link readLSPTokens} places every token
+ * independently of its neighbors. `multilineTokenSupport` is `false` because a token's length counts
+ * across line breaks and the decoder reads no document text to find them.
  */
 export const LSP_CAPABILITIES = Object.freeze({
 	general: Object.freeze({ positionEncodings: Object.freeze(['utf-16']) }),
 	textDocument: Object.freeze({
 		synchronization: Object.freeze({}),
-		publishDiagnostics: Object.freeze({}),
-		diagnostic: Object.freeze({}),
+		publishDiagnostics: Object.freeze({
+			relatedInformation: true,
+			tagSupport: Object.freeze({ valueSet: LSP_DIAGNOSTIC_TAGS }),
+			codeDescriptionSupport: true,
+		}),
+		diagnostic: Object.freeze({
+			relatedInformation: true,
+			tagSupport: Object.freeze({ valueSet: LSP_DIAGNOSTIC_TAGS }),
+			codeDescriptionSupport: true,
+		}),
+		semanticTokens: Object.freeze({
+			requests: Object.freeze({ full: true }),
+			tokenTypes: LSP_TOKEN_TYPES,
+			tokenModifiers: LSP_TOKEN_MODIFIERS,
+			formats: Object.freeze(['relative'] as const),
+			overlappingTokenSupport: true,
+			multilineTokenSupport: false,
+		}),
 	}),
 } satisfies LSPClientCapabilities)
 

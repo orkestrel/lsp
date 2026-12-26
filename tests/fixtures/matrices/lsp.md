@@ -1,24 +1,37 @@
 # LSP Client Lifecycle
 
-How does `LSPClient` transition across lifecycle phases, document operations, transport exits, and teardown?
+How does `LSPClient` transition across lifecycle phases, document operations, transport exits, and teardown, what does it answer a semantic token request, and how does the decoder read each class of token data?
 
 ## Reading
 
 - Each row is one rule: all non-blank condition cells must match for the row to fire.
 - Blank condition cells impose no restriction on that column.
 - `holds` rows describe implemented behavior verified against `'ruled'` and `'today'`.
+- Each rule table reads its own condition columns, so a subject meets the rows of one table alone.
 - `owed <unit>` rows record target behavior not yet delivered; `out` rows are retired.
 
 ## Axes
 
-| column       | part      | from                                                   |
-| ------------ | --------- | ------------------------------------------------------ |
-| from         | condition | `LSPClient` observable lifecycle state                 |
-| event        | condition | `LSPClient` method call or transport exit signal       |
-| to           | outcome   | resulting `LSPClient` observable lifecycle state       |
-| outcome      | outcome   | operation resolution, refusal error code, or exit mode |
-| capabilities | outcome   | whether `client.capabilities` is populated             |
-| emits        | outcome   | `LSPClientEventMap` event emitted or `none`            |
+| column       | part      | from                                                           |
+| ------------ | --------- | -------------------------------------------------------------- |
+| from         | condition | `LSPClient` observable lifecycle state                         |
+| event        | condition | `LSPClient` method call or transport exit signal               |
+| to           | outcome   | resulting `LSPClient` observable lifecycle state               |
+| outcome      | outcome   | operation resolution, refusal error code, or exit mode         |
+| capabilities | outcome   | whether `client.capabilities` is populated                     |
+| emits        | outcome   | `LSPClientEventMap` event emitted or `none`                    |
+| data         | condition | `LSP_TOKEN_INPUTS` class of the data `readLSPTokens` reads     |
+| decoded      | outcome   | whether `readLSPTokens` returned tokens, or its error code     |
+| refusal      | outcome   | the `LSP_TOKEN_REFUSALS` name of the refusal, or `none`        |
+| span         | outcome   | the last decoded token's absolute start and end                |
+| named        | outcome   | the last decoded token's type and modifiers                    |
+| phase        | condition | `LSPClient` lifecycle phase when `tokens` is called            |
+| document     | condition | whether the client opened the requested URI                    |
+| provider     | condition | the `semanticTokensProvider` form the server reported          |
+| signal       | condition | when the call's signal aborts                                  |
+| result       | condition | what settles the request after it is written                   |
+| answer       | outcome   | what the `tokens` promise resolved with, or its error code     |
+| wire         | outcome   | whether the request was written, and whether a cancel followed |
 
 ## Client lifecycle
 
@@ -64,3 +77,45 @@ How does `LSPClient` transition across lifecycle phases, document operations, tr
 | lsp-38 | destroyed | closeMissing  | destroyed | closed      | absent       | "none" | Rejects missing-document close with closed after client reached terminal destroyed state.                | holds |       |
 | lsp-39 | destroyed | transportExit | destroyed | ignored     | absent       | "none" | Ignores late transport exit without emitting after destroy detached listeners and reached destroyed.     | holds |       |
 | lsp-40 | destroyed | destroy       | destroyed | destroyed   | absent       | "none" | Remains destroyed idempotently when destroy is called again in destroyed state.                          | holds |       |
+
+## Token decoding
+
+| id     | data            | decoded  | refusal  | span         | named                         | why                                                                | state | today |
+| ------ | --------------- | -------- | -------- | ------------ | ----------------------------- | ------------------------------------------------------------------ | ----- | ----- |
+| lsp-41 | empty           | empty    | "none"   |              |                               | Reads no integers as no tokens.                                    | holds |       |
+| lsp-42 | truncated       | protocol | length   |              |                               | Refuses a last token short of its five integers.                   | holds |       |
+| lsp-43 | overrun         | protocol | length   |              |                               | Refuses integers left over after the last whole token.             | holds |       |
+| lsp-44 | negative        | protocol | integer  |              |                               | Refuses a step behind the preceding token.                         | holds |       |
+| lsp-45 | fractional      | protocol | integer  |              |                               | Refuses a step that names no whole position.                       | holds |       |
+| lsp-46 | infinite        | protocol | integer  |              |                               | Refuses a value no integer represents.                             | holds |       |
+| lsp-47 | sparse          | protocol | integer  |              |                               | Refuses a hole, which carries no integer.                          | holds |       |
+| lsp-48 | unsafe          | protocol | position |              |                               | Refuses a sum that no longer names one exact position.             | holds |       |
+| lsp-49 | typeLast        | tokens   | "none"   | 0:0 to 0:4   | selfKeyword                   | Reads the last legend entry, a server name outside the vocabulary. | holds |       |
+| lsp-50 | typeOutside     | protocol | type     |              |                               | Refuses a type index equal to the legend size.                     | holds |       |
+| lsp-51 | modifierNone    | tokens   | "none"   | 0:0 to 0:5   | keyword                       | Reads no bit as no modifier.                                       | holds |       |
+| lsp-52 | modifierAll     | tokens   | "none"   | 0:0 to 0:5   | variable declaration readonly | Reads each set bit as its modifier in legend order.                | holds |       |
+| lsp-53 | modifierOutside | protocol | modifier |              |                               | Refuses the first modifier bit past the legend.                    | holds |       |
+| lsp-54 | signOutside     | protocol | modifier |              |                               | Refuses modifier bit 31, which a signed shift reads as negative.   | holds |       |
+| lsp-55 | signInside      | tokens   | "none"   | 0:0 to 0:5   | variable bit31                | Reads modifier bit 31 when the legend names it.                    | holds |       |
+| lsp-56 | zeroLength      | tokens   | "none"   | 0:3 to 0:3   | keyword                       | Reads a zero length as an empty range.                             | holds |       |
+| lsp-57 | sameLine        | tokens   | "none"   | 0:10 to 0:12 | variable                      | Steps the character from the preceding token on one line.          | holds |       |
+| lsp-58 | lineStep        | tokens   | "none"   | 2:6 to 2:8   | variable                      | Resets the character at a line step.                               | holds |       |
+| lsp-59 | overlap         | tokens   | "none"   | 0:5 to 0:7   | variable                      | Reads a token inside the preceding one without moving either.      | holds |       |
+
+## Token request
+
+| id     | phase     | document | provider                       | signal      | result          | answer   | wire    | why                                                                             | state | today |
+| ------ | --------- | -------- | ------------------------------ | ----------- | --------------- | -------- | ------- | ------------------------------------------------------------------------------- | ----- | ----- |
+| lsp-60 |           |          |                                | aborted     |                 | aborted  | "none"  | Refuses an already-aborted signal before reading any other state.               | holds |       |
+| lsp-61 | not ready |          |                                | not aborted |                 | closed   | "none"  | Refuses a client that is not ready, whatever the document or the server.        | holds |       |
+| lsp-62 | ready     | missing  |                                | not aborted |                 | protocol | "none"  | Refuses a URI the ready client never opened.                                    | holds |       |
+| lsp-63 | ready     | open     | absent \| unstated \| disabled | not aborted |                 | protocol | "none"  | Refuses a provider that offers no full-document tokens.                         | holds |       |
+| lsp-64 | ready     | open     | full \| delta                  | aborting    |                 | aborted  | cancel  | Rejects at the signal, cancels the request, and ignores whatever settles later. | holds |       |
+| lsp-65 | ready     | open     | full \| delta                  | live        | tokens          | tokens   | request | Resolves the decoded tokens.                                                    | holds |       |
+| lsp-66 | ready     | open     | full \| delta                  | live        | null            | empty    | request | Resolves no tokens for a server that reports none.                              | holds |       |
+| lsp-67 | ready     | open     | full \| delta                  | live        | malformed       | protocol | request | Rejects a result the guard refuses.                                             | holds |       |
+| lsp-68 | ready     | open     | full \| delta                  | live        | undecodable     | protocol | request | Rejects a well-formed result whose type index is outside the legend.            | holds |       |
+| lsp-69 | ready     | open     | full \| delta                  | live        | error           | server   | request | Rejects with the error response the server sent.                                | holds |       |
+| lsp-70 | ready     | open     | full \| delta                  | live        | unwritten       | closed   | request | Rejects when the transport refuses the write.                                   | holds |       |
+| lsp-71 | ready     | open     | full \| delta                  | live        | release         | closed   | cancel  | Rejects and cancels when the document closes first.                             | holds |       |
+| lsp-72 | ready     | open     | full \| delta                  | live        | destroy \| exit | closed   | request | Rejects when teardown or the peer exit drains the generation.                   | holds |       |
